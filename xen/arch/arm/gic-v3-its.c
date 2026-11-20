@@ -47,7 +47,8 @@ struct its_device {
     paddr_t guest_doorbell;             /* Identifies the virtual ITS */
     uint32_t host_devid;
     uint32_t guest_devid;
-    uint32_t eventids;                  /* Number of event IDs (MSIs) */
+    uint32_t eventids;                  /* Events visible to host lookup */
+    uint32_t nr_events;                 /* Allocated events, never shrinks */
     uint32_t *host_lpi_blocks;          /* Which LPIs are used on the host */
     struct pending_irq *pend_irqs;      /* One struct per event */
 };
@@ -891,6 +892,7 @@ int gicv3_its_map_guest_device(struct domain *d,
     dev->guest_devid = guest_devid;
     dev->host_devid = host_devid;
     dev->eventids = nr_events;
+    dev->nr_events = nr_events;
 
     rb_link_node(&dev->rbnode, parent, new);
     rb_insert_color(&dev->rbnode, &d->arch.vgic.its_devices);
@@ -1007,6 +1009,27 @@ struct pending_irq *gicv3_its_get_event_pending_irq(struct domain *d,
                                                     uint32_t eventid)
 {
     return get_event_pending_irq(d, vdoorbell_address, vdevid, eventid, NULL);
+}
+
+/*
+ * Return the number of events allocated for a guest device, or 0 when the
+ * device is not mapped. This is Xen's own record, so it stays valid while
+ * the guest's translation tables are unreadable or already inconsistent.
+ */
+uint32_t gicv3_its_get_device_events(struct domain *d,
+                                     paddr_t vdoorbell_address,
+                                     uint32_t vdevid)
+{
+    struct its_device *dev;
+    uint32_t nr_events = 0;
+
+    spin_lock(&d->arch.vgic.its_devices_lock);
+    dev = get_its_device(d, vdoorbell_address, vdevid);
+    if ( dev )
+        nr_events = dev->nr_events;
+    spin_unlock(&d->arch.vgic.its_devices_lock);
+
+    return nr_events;
 }
 
 int gicv3_remove_guest_event(struct domain *d, paddr_t vdoorbell_address,

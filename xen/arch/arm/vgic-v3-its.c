@@ -583,65 +583,78 @@ static int its_discard_event(struct virt_its *its,
 
     ASSERT(spin_is_locked(&its->its_lock));
 
-    if ( !read_itte(its, vdevid, vevid, &vcpu, &vlpi) )
+    /*
+     * Use Xen's own bookkeeping instead of the guest's translation tables.
+     * Those tables live in guest memory, so they can be unreadable or
+     * inconsistent exactly when the device is being torn down. A stale
+     * radix entry must not outlive the pending_irq storage.
+     */
+    p = gicv3_its_get_event_pending_irq(its->d, its->doorbell_address,
+                                        vdevid, vevid);
+    if ( !p || p->irq == INVALID_LPI )
         return -ENOENT;
 
-    if ( vlpi == INVALID_LPI )
-        return -ENOENT;
+    vlpi = p->irq;
 
     /*
-     * TODO: This relies on the VCPU being correct in the ITS tables.
-     * This can be fixed by either using a per-IRQ lock or by using
-     * the VCPU ID from the pending_irq instead.
+     * Stop new lookups before draining the vCPU queues. The slot is reset
+     * even if the tree no longer points at it, so a stale binding cannot
+     * keep the device from being retired.
      */
-    spin_lock_irqsave(&vcpu->arch.vgic.lock, flags);
+    write_lock_irqsave(&its->d->arch.vgic.pend_lpi_tree_lock, flags);
+    if ( radix_tree_lookup(&its->d->arch.vgic.pend_lpi_tree, vlpi) == p )
+        radix_tree_delete(&its->d->arch.vgic.pend_lpi_tree, vlpi);
+    write_unlock_irqrestore(&its->d->arch.vgic.pend_lpi_tree_lock, flags);
 
-    /* Remove the pending_irq from the tree. */
-    write_lock(&its->d->arch.vgic.pend_lpi_tree_lock);
-    p = radix_tree_delete(&its->d->arch.vgic.pend_lpi_tree, vlpi);
-    write_unlock(&its->d->arch.vgic.pend_lpi_tree_lock);
-
-    if ( !p )
+    /*
+     * MOVI may have changed the target while the LPI was already queued.
+     * Drain references under each queue's own lock. The LR queue is a
+     * subset of inflight_irqs, and LRs hold an INTID, not a pointer.
+     */
+    for_each_vcpu ( its->d, vcpu )
     {
-        spin_unlock_irqrestore(&vcpu->arch.vgic.lock, flags);
+        struct pending_irq *iter;
 
-        return -ENOENT;
+        spin_lock_irqsave(&vcpu->arch.vgic.lock, flags);
+        list_for_each_entry ( iter, &vcpu->arch.vgic.inflight_irqs, inflight )
+            if ( iter == p )
+            {
+                vgic_remove_irq_from_queues(vcpu, p);
+                break;
+            }
+        spin_unlock_irqrestore(&vcpu->arch.vgic.lock, flags);
     }
 
-    /* Cleanup the pending_irq and disconnect it from the LPI. */
-    vgic_remove_irq_from_queues(vcpu, p);
     vgic_init_pending_irq(p, INVALID_LPI);
 
-    spin_unlock_irqrestore(&vcpu->arch.vgic.lock, flags);
-
-    /* Remove the corresponding host LPI entry */
+    /* Remove the corresponding host LPI entry. */
     return gicv3_remove_guest_event(its->d, its->doorbell_address,
                                     vdevid, vevid);
 }
 
+/*
+ * Release the guest bindings of a device. The event count comes from Xen's
+ * record of the mapping, not from the guest's device table: that table can
+ * be unreadable, and its Size field is guest-controlled.
+ */
 static void its_unmap_device(struct virt_its *its, uint32_t devid)
 {
-    dev_table_entry_t itt;
-    uint64_t evid;
+    uint32_t evid, nr_events;
+
+    /*
+     * Take the count before the ITS lock: the accessor takes the device
+     * tree lock, and commands on this vITS are already serialised by
+     * vcmd_lock, so the device cannot go away in between.
+     */
+    nr_events = gicv3_its_get_device_events(its->d, its->doorbell_address,
+                                            devid);
 
     spin_lock(&its->its_lock);
 
-    if ( its_get_itt(its, devid, &itt) )
-        goto out;
-
-    /*
-     * For DomUs we need to check that the number of events per device
-     * is really limited, otherwise looping over all events can take too
-     * long for a guest. This ASSERT can then be removed if that is
-     * covered.
-     */
-    ASSERT(is_hardware_domain(its->d));
-
-    for ( evid = 0; evid < DEV_TABLE_ITT_SIZE(itt); evid++ )
+    for ( evid = 0; evid < nr_events; evid++ )
         /* Don't care about errors here, clean up as much as possible. */
         its_discard_event(its, devid, evid);
 
-out:
     spin_unlock(&its->its_lock);
 }
 

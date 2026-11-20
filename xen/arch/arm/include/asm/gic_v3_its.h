@@ -197,6 +197,9 @@ struct pending_irq *gicv3_its_get_event_pending_irq(struct domain *d,
                                                     paddr_t vdoorbell_address,
                                                     uint32_t vdevid,
                                                     uint32_t eventid);
+uint32_t gicv3_its_get_device_events(struct domain *d,
+                                     paddr_t vdoorbell_address,
+                                     uint32_t vdevid);
 int gicv3_remove_guest_event(struct domain *d, paddr_t vdoorbell_address,
                                      uint32_t vdevid, uint32_t eventid);
 struct pending_irq *gicv3_assign_guest_event(struct domain *d,
