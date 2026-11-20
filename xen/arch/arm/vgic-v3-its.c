@@ -436,7 +436,7 @@ static void update_lpi_vgic_status(struct vcpu *v, struct pending_irq *p)
     {
         if ( !list_empty(&p->inflight) &&
              !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
-            gic_raise_guest_irq(v, p->irq, p->lpi_priority);
+            gic_raise_guest_irq(v, p);
     }
     else
         gic_remove_from_lr_pending(v, p);
@@ -693,7 +693,8 @@ static int its_handle_mapd(struct virt_its *its, uint64_t *cmdptr)
         ret = gicv3_its_map_guest_device(its->d, its->doorbell_address, devid,
                                          its->doorbell_address, devid,
                                          BIT(size, UL), valid);
-        if ( ret && valid )
+        /* An already absent device has nothing left to unmap on the host. */
+        if ( ret && (valid || ret != -ENOENT) )
             return ret;
     }
 
@@ -717,6 +718,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
     uint16_t collid = its_cmd_get_collection(cmdptr);
     struct pending_irq *pirq;
     struct vcpu *vcpu = NULL;
+    unsigned long flags;
     int ret = -1;
 
     if ( its_cmd_get_command(cmdptr) == GITS_CMD_MAPI )
@@ -737,7 +739,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
 
     /* Sanitize collection ID and interrupt ID */
     vcpu = get_vcpu_from_collection(its, collid);
-    if ( !vcpu || intid >= its->d->arch.vgic.nr_lpis )
+    if ( !vcpu || !is_lpi(intid) || intid >= its->d->arch.vgic.nr_lpis )
     {
         spin_unlock(&its->its_lock);
         return -1;
@@ -784,9 +786,9 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
      * Now insert the pending_irq into the domain's LPI tree, so that
      * it becomes live.
      */
-    write_lock(&its->d->arch.vgic.pend_lpi_tree_lock);
+    write_lock_irqsave(&its->d->arch.vgic.pend_lpi_tree_lock, flags);
     ret = radix_tree_insert(&its->d->arch.vgic.pend_lpi_tree, intid, pirq);
-    write_unlock(&its->d->arch.vgic.pend_lpi_tree_lock);
+    write_unlock_irqrestore(&its->d->arch.vgic.pend_lpi_tree_lock, flags);
 
     if ( !ret )
         return 0;
@@ -798,6 +800,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
      * cleanup and return an error here in any case.
      */
 out_remove_host_entry:
+    vgic_init_pending_irq(pirq, INVALID_LPI);
     gicv3_remove_guest_event(its->d, its->doorbell_address, devid, eventid);
 
 out_remove_mapping:

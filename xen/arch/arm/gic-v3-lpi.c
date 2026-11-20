@@ -167,18 +167,15 @@ uint64_t gicv3_get_redist_address(unsigned int cpu, bool use_pta)
 
 void vgic_vcpu_inject_lpi(struct domain *d, unsigned int virq)
 {
-    /*
-     * TODO: this assumes that the struct pending_irq stays valid all of
-     * the time. We cannot properly protect this with the current locking
-     * scheme, but the future per-IRQ lock will solve this problem.
-     */
-    struct pending_irq *p = irq_to_pending(d->vcpu[0], virq);
+    struct pending_irq *p;
+    unsigned long flags;
     unsigned int vcpu_id;
 
-    if ( !p )
-        return;
-
-    vcpu_id = ACCESS_ONCE(p->lpi_vcpu_id);
+    /* Sample the target before DISCARD can remove and reset the slot. */
+    read_lock_irqsave(&d->arch.vgic.pend_lpi_tree_lock, flags);
+    p = radix_tree_lookup(&d->arch.vgic.pend_lpi_tree, virq);
+    vcpu_id = p ? ACCESS_ONCE(p->lpi_vcpu_id) : d->max_vcpus;
+    read_unlock_irqrestore(&d->arch.vgic.pend_lpi_tree_lock, flags);
     if ( vcpu_id >= d->max_vcpus )
           return;
 
