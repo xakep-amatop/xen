@@ -209,7 +209,7 @@
 #define ICH_VMCR_PRIORITY_MASK       0xff
 #define ICH_VMCR_PRIORITY_SHIFT      24
 
-#define ICH_LR_VIRTUAL_MASK          0xffff
+#define ICH_LR_VIRTUAL_MASK          GENMASK(23, 0)
 #define ICH_LR_VIRTUAL_SHIFT         0
 #define ICH_LR_CPUID_MASK            0x7
 #define ICH_LR_CPUID_SHIFT           10
@@ -230,6 +230,8 @@
 #define ICH_LR_HW                    (1ULL << 61)
 
 #define ICH_VTR_NRLRGS               0xf
+#define ICH_VTR_IDBITS_MASK          GENMASK(25, 23)
+#define ICH_VTR_IDBITS_24            BIT(23, UL)
 #define ICH_VTR_PRIBITS_MASK         0x7
 #define ICH_VTR_PRIBITS_SHIFT        29
 

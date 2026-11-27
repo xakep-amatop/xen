@@ -439,7 +439,9 @@ static uint64_t sanitize_pendbaser(uint64_t reg)
 static void vgic_vcpu_enable_lpis(struct vcpu *v)
 {
     uint64_t reg = v->domain->arch.vgic.rdist_propbase;
-    unsigned int nr_lpis = BIT((reg & 0x1f) + 1, UL);
+    unsigned int id_bits = min_t(unsigned int, (reg & 0x1f) + 1,
+                                 v->domain->arch.vgic.intid_bits);
+    unsigned int nr_lpis = BIT(id_bits, UL);
 
     /* rdists_enabled is protected by the domain lock. */
     ASSERT(spin_is_locked(&v->domain->arch.vgic.lock));

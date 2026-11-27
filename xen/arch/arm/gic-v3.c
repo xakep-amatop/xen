@@ -40,6 +40,7 @@ static struct {
     uint32_t  rdist_stride;
     unsigned int rdist_count; /* Number of rdist regions count */
     unsigned int nr_priorities;
+    unsigned int vgic_id_bits;
     spinlock_t lock;
 } gicv3;
 
@@ -1109,6 +1110,13 @@ static void gicv3_hyp_init(void)
     WRITE_SYSREG(GICH_HCR_EN, ICH_HCR_EL2);
 }
 
+static unsigned int gicv3_lr_id_bits(void)
+{
+    register_t vtr = READ_SYSREG(ICH_VTR_EL2);
+
+    return (vtr & ICH_VTR_IDBITS_MASK) == ICH_VTR_IDBITS_24 ? 24 : 16;
+}
+
 /* Set up the per-CPU parts of the GIC for a secondary CPU */
 static int gicv3_secondary_cpu_init(void)
 {
@@ -1119,6 +1127,15 @@ static int gicv3_secondary_cpu_init(void)
     res = gicv3_cpu_init();
     if ( res )
         goto out;
+
+    if ( gicv3_lr_id_bits() < gicv3.vgic_id_bits )
+    {
+        printk(XENLOG_ERR "GICv3: CPU%u cannot inject %u-bit virtual INTIDs\n",
+               smp_processor_id(), gicv3.vgic_id_bits);
+        gicv3_cpu_disable();
+        res = -ENODEV;
+        goto out;
+    }
 
     gicv3_hyp_init();
 
@@ -2486,7 +2503,6 @@ static int __init gicv3_init(void)
     reg = readl_relaxed(GICD + GICD_TYPER);
     intid_bits = GICD_TYPE_ID_BITS(reg);
 
-    vgic_v3_setup_hw(dbase, gicv3.rdist_count, gicv3.rdist_regions, intid_bits);
     gicv3_init_v2();
 
     spin_lock_init(&gicv3.lock);
@@ -2505,6 +2521,11 @@ static int __init gicv3_init(void)
     res = gicv3_cpu_init();
     if ( res )
         goto out;
+
+    /* The virtual Distributor must only advertise IDs the LRs can inject. */
+    gicv3.vgic_id_bits = min(intid_bits, gicv3_lr_id_bits());
+    vgic_v3_setup_hw(dbase, gicv3.rdist_count, gicv3.rdist_regions,
+                     gicv3.vgic_id_bits);
 
     gicv3_hyp_init();
 
