@@ -479,6 +479,10 @@ static int vgic_v2_distr_mmio_write(struct vcpu *v, mmio_info_t *info,
         rank = vgic_rank_offset(v, 1, gicd_reg - GICD_ISPENDR, DABT_WORD);
         if ( rank == NULL ) goto write_ignore;
 
+        /* SGI pending state is controlled per source on GICv2. */
+        if ( !rank->index )
+            r &= GENMASK(31, NR_GIC_SGI);
+
         vgic_set_irqs_pending(v, r, rank->index);
 
         return 1;
@@ -487,6 +491,9 @@ static int vgic_v2_distr_mmio_write(struct vcpu *v, mmio_info_t *info,
         if ( dabt.size != DABT_WORD ) goto bad_width;
         rank = vgic_rank_offset(v, 1, gicd_reg - GICD_ICPENDR, DABT_WORD);
         if ( rank == NULL ) goto write_ignore;
+
+        if ( !rank->index )
+            r &= GENMASK(31, NR_GIC_SGI);
 
         vgic_check_inflight_irqs_pending(v, rank->index, r);
 
