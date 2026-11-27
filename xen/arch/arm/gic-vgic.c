@@ -316,6 +316,49 @@ out:
     spin_unlock(&v->arch.vgic.lock);
 }
 
+#ifdef CONFIG_GICV3
+/* Clear a software edge on its queue owner. An active IRQ stays in its LR. */
+void gic_clear_edge_pending(struct vcpu *v, struct pending_irq *p)
+{
+    ASSERT(spin_is_locked(&v->arch.vgic.lock));
+    ASSERT(!p->desc);
+
+    if ( test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
+    {
+        struct gic_lr val;
+        unsigned int lr = p->lr;
+
+        /* Only this vCPU's live LRs are accessible here. */
+        if ( v != current || lr >= gic_get_nr_lrs() ||
+             !test_bit(lr, &this_cpu(lr_mask)) )
+            return;
+
+        gic_hw_ops->read_lr(lr, &val);
+        if ( val.virq != p->irq || val.hw_status )
+            return;
+
+        if ( val.active )
+        {
+            clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+            if ( val.pending )
+            {
+                val.pending = false;
+                gic_hw_ops->write_lr(lr, &val);
+            }
+            return;
+        }
+
+        gic_hw_ops->clear_lr(lr);
+        clear_bit(lr, &this_cpu(lr_mask));
+        clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
+        clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
+        p->lr = GIC_INVALID_LR;
+    }
+
+    vgic_remove_irq_from_queues(v, p);
+}
+#endif
+
 void gic_clear_pending_irqs(struct vcpu *v)
 {
     struct pending_irq *p, *t;
