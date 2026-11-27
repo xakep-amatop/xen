@@ -156,13 +156,12 @@ void vgic_put_irq(struct domain *d, struct vgic_irq *irq)
  * @irq:    The irq to route. Must be already locked.
  *
  * Based on the current state of the interrupt (enabled, pending,
- * active, vcpu and target_vcpu), compute the next vcpu this should be
- * given to. Return NULL if this shouldn't be injected at all.
+ * active, vcpu and target_vcpu), compute the vCPU whose active/pending
+ * list should contain the IRQ.
  *
  * Requires the IRQ lock to be held.
  *
- * Returns: The pointer to the virtual CPU this interrupt should be injected
- *          to. Will be NULL if this IRQ does not need to be injected.
+ * Returns: The target vCPU, or NULL if the IRQ should not be queued.
  */
 static struct vcpu *vgic_target_oracle(struct vgic_irq *irq)
 {
@@ -172,20 +171,9 @@ static struct vcpu *vgic_target_oracle(struct vgic_irq *irq)
     if ( irq->active )
         return irq->vcpu ? : irq->target_vcpu;
 
-    /*
-     * If the IRQ is not active but enabled and pending, we should direct
-     * it to its configured target VCPU.
-     * If the distributor is disabled, pending interrupts shouldn't be
-     * forwarded.
-     */
+    /* Keep pending IRQs queued even while the distributor is disabled. */
     if ( irq->enabled && irq_is_pending(irq) )
-    {
-        if ( unlikely(irq->target_vcpu &&
-                      !irq->target_vcpu->domain->arch.vgic.enabled) )
-            return NULL;
-
         return irq->target_vcpu;
-    }
 
     /*
      * If neither active nor pending and enabled, then this IRQ should not
@@ -289,16 +277,16 @@ retry:
     vcpu = vgic_target_oracle(irq);
     if ( irq->vcpu || !vcpu )
     {
+        bool retarget = irq->vcpu != vcpu;
+
         /*
-         * If this IRQ is already on a VCPU's ap_list, then it
-         * cannot be moved or modified and there is no more work for
-         * us to do.
+         * If this IRQ is already on a vCPU's ap_list, its current owner
+         * folds any LR state before moving it.
          *
          * Otherwise, if the irq is not pending and enabled, it does
          * not need to be inserted into an ap_list and there is also
          * no more work for us to do.
          */
-        /* The current owner folds any LR state before moving the IRQ. */
         vcpu = irq->vcpu;
         spin_unlock_irqrestore(&irq->irq_lock, flags);
 
@@ -311,7 +299,7 @@ retry:
          * won't see this one until it exits for some other
          * reason.
          */
-        if ( vcpu )
+        if ( vcpu && (retarget || read_atomic(&d->arch.vgic.enabled)) )
             vcpu_kick(vcpu);
 
         return;
@@ -360,7 +348,8 @@ retry:
     spin_unlock(&irq->irq_lock);
     spin_unlock_irqrestore(&vcpu->arch.vgic.ap_list_lock, flags);
 
-    vcpu_kick(vcpu);
+    if ( read_atomic(&d->arch.vgic.enabled) )
+        vcpu_kick(vcpu);
 
     return;
 }
@@ -516,7 +505,7 @@ retry:
         spin_unlock(&irq->irq_lock);
         spin_unlock(&vcpuB->arch.vgic.ap_list_lock);
         spin_unlock_irqrestore(&vcpuA->arch.vgic.ap_list_lock, flags);
-        if ( moved )
+        if ( moved && read_atomic(&vcpu->domain->arch.vgic.enabled) )
             vcpu_kick(target_vcpu);
         goto retry;
     }
@@ -531,11 +520,11 @@ static void vgic_fold_lr_state(struct vcpu *vcpu)
 
 /* Requires the irq_lock to be held. */
 static void vgic_populate_lr(struct vcpu *vcpu,
-                             struct vgic_irq *irq, int lr)
+                             struct vgic_irq *irq, int lr, bool allow_pending)
 {
     ASSERT(spin_is_locked(&irq->irq_lock));
 
-    vgic_v2_populate_lr(vcpu, irq, lr);
+    vgic_v2_populate_lr(vcpu, irq, lr, allow_pending);
 }
 
 static void vgic_set_underflow(struct vcpu *vcpu)
@@ -564,6 +553,7 @@ static int compute_ap_list_depth(struct vcpu *vcpu)
 static void vgic_flush_lr_state(struct vcpu *vcpu)
 {
     struct vgic_cpu *vgic_cpu = &vcpu->arch.vgic;
+    bool enabled = read_atomic(&vcpu->domain->arch.vgic.enabled);
     struct vgic_irq *irq;
     int count = 0;
 
@@ -576,8 +566,8 @@ static void vgic_flush_lr_state(struct vcpu *vcpu)
     {
         spin_lock(&irq->irq_lock);
 
-        if ( likely(vgic_target_oracle(irq) == vcpu) )
-            vgic_populate_lr(vcpu, irq, count++);
+        if ( (enabled || irq->active) && vgic_target_oracle(irq) == vcpu )
+            vgic_populate_lr(vcpu, irq, count++, enabled && irq->enabled);
 
         spin_unlock(&irq->irq_lock);
 
@@ -663,7 +653,7 @@ int vgic_vcpu_pending_irq(struct vcpu *vcpu)
     unsigned long flags;
     int ret = 0;
 
-    if ( !vcpu->domain->arch.vgic.enabled )
+    if ( !read_atomic(&vcpu->domain->arch.vgic.enabled) )
         return 0;
 
     spin_lock_irqsave(&vgic_cpu->ap_list_lock, flags);
@@ -688,12 +678,20 @@ void vgic_kick_vcpus(struct domain *d)
     struct vcpu *vcpu;
 
     /*
-     * We've injected an interrupt, time to find out who deserves
-     * a good kick...
+     * An edge may already reside in an LR, with its software latch clear.
+     * Have its owner fold the LR and apply the new distributor state.
      */
     for_each_vcpu( d, vcpu )
     {
-        if ( vgic_vcpu_pending_irq(vcpu) )
+        struct vgic_cpu *cpu = &vcpu->arch.vgic;
+        unsigned long flags;
+        bool queued;
+
+        spin_lock_irqsave(&cpu->ap_list_lock, flags);
+        queued = !list_empty(&cpu->ap_list_head);
+        spin_unlock_irqrestore(&cpu->ap_list_lock, flags);
+
+        if ( queued )
             vcpu_kick(vcpu);
     }
 }

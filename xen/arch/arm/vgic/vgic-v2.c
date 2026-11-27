@@ -127,6 +127,8 @@ void vgic_v2_fold_lr_state(struct vcpu *vcpu)
 
         /* Always preserve the active bit */
         irq->active = lr_val.active;
+        if ( lr_val.active && vgic_irq_is_sgi(intid) )
+            irq->active_source = lr_val.virt.source;
 
         /* Edge is the only case where we preserve the pending bit */
         if ( irq->config == VGIC_CONFIG_EDGE && lr_val.pending )
@@ -137,8 +139,9 @@ void vgic_v2_fold_lr_state(struct vcpu *vcpu)
                 irq->source |= (1U << lr_val.virt.source);
         }
 
-        /* Clear soft pending state when level irqs have been acked. */
-        if ( irq->config == VGIC_CONFIG_LEVEL && !lr_val.pending )
+        /* Only an LR populated as pending can acknowledge a level IRQ. */
+        if ( irq->config == VGIC_CONFIG_LEVEL && irq->lr_pending &&
+             !lr_val.pending )
             irq->pending_latch = false;
 
         /*
@@ -181,6 +184,7 @@ void vgic_v2_fold_lr_state(struct vcpu *vcpu)
  * @vcpu: The VCPU which the given @irq belongs to.
  * @irq:  The IRQ to convert into an LR. The irq_lock must be held already.
  * @lr:   The LR number to transfer the state into.
+ * @allow_pending: Whether pending state can be forwarded to the guest.
  *
  * This moves a virtual IRQ, represented by its vgic_irq, into a list register.
  * Apart from translating the logical state into the LR bitfields, it also
@@ -189,18 +193,37 @@ void vgic_v2_fold_lr_state(struct vcpu *vcpu)
  * for a level sensitive IRQ the pending state value is unchanged, as it is
  * dictated directly by the input line level.
  *
- * If @irq describes an SGI with multiple sources, we choose the
- * lowest-numbered source VCPU and clear that bit in the source bitmap.
+ * Select an SGI's lowest-numbered pending source unless its active
+ * source still owns the LR.
  *
  * The irq_lock must be held by the caller.
  */
-void vgic_v2_populate_lr(struct vcpu *vcpu, struct vgic_irq *irq, int lr)
+void vgic_v2_populate_lr(struct vcpu *vcpu, struct vgic_irq *irq, int lr,
+                         bool allow_pending)
 {
     struct gic_lr lr_val = {0};
 
     lr_val.virq = irq->intid;
+    lr_val.active = irq->active;
 
-    if ( irq_is_pending(irq) )
+    if ( irq->active && vgic_irq_is_sgi(irq->intid) )
+    {
+        lr_val.virt.source = irq->active_source;
+
+        /*
+         * One LR has a single source field. Keep a different pending
+         * sender in software until the guest deactivates the current SGI.
+         */
+        if ( allow_pending && irq->source &&
+             !(irq->source & (1U << irq->active_source)) )
+        {
+            lr_val.virt.eoi = true;
+            allow_pending = false;
+        }
+    }
+
+    /* A hardware LR cannot hold both active and pending state. */
+    if ( allow_pending && !(irq->hw && irq->active) && irq_is_pending(irq) )
     {
         lr_val.pending = true;
 
@@ -209,35 +232,25 @@ void vgic_v2_populate_lr(struct vcpu *vcpu, struct vgic_irq *irq, int lr)
 
         if ( vgic_irq_is_sgi(irq->intid) )
         {
-            uint32_t src = ffs(irq->source);
-
-            BUG_ON(!src);
-            lr_val.virt.source = (src - 1);
-            irq->source &= ~(1 << (src - 1));
+            BUG_ON(!irq->source);
+            if ( !irq->active )
+                lr_val.virt.source = ffs(irq->source) - 1;
+            irq->source &= ~(1U << lr_val.virt.source);
             if ( irq->source )
+            {
                 irq->pending_latch = true;
+                lr_val.virt.eoi = true;
+            }
         }
     }
-
-    lr_val.active = irq->active;
 
     if ( irq->hw )
     {
         lr_val.hw_status = true;
         lr_val.hw.pirq = irq->hwintid;
-        /*
-         * Never set pending+active on a HW interrupt, as the
-         * pending state is kept at the physical distributor
-         * level.
-         */
-        if ( irq->active && irq_is_pending(irq) )
-            lr_val.pending = false;
     }
-    else
-    {
-        if ( irq->config == VGIC_CONFIG_LEVEL )
-            lr_val.virt.eoi = true;
-    }
+    else if ( irq->config == VGIC_CONFIG_LEVEL )
+        lr_val.virt.eoi = true;
 
     /*
      * Level-triggered mapped IRQs are special because we only observe
@@ -251,6 +264,7 @@ void vgic_v2_populate_lr(struct vcpu *vcpu, struct vgic_irq *irq, int lr)
     /* The GICv2 LR only holds five bits of priority. */
     lr_val.priority = irq->priority >> 3;
 
+    irq->lr_pending = lr_val.pending;
     gic_hw_ops->write_lr(lr, &lr_val);
 }
 
