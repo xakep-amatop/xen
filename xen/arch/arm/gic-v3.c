@@ -1284,6 +1284,9 @@ static void gicv3_read_lr(int lr, struct gic_lr *lr_reg)
     lrv = gicv3_ich_read_lr(lr);
 
     lr_reg->virq = (lrv >> ICH_LR_VIRTUAL_SHIFT) & ICH_LR_VIRTUAL_MASK;
+    /* In legacy mode bits [12:10] hold the SGI source PE. */
+    if ( current->domain->arch.vgic.version == GIC_V2 )
+        lr_reg->virq &= GICC_IA_IRQ;
 
     lr_reg->priority  = (lrv >> ICH_LR_PRIORITY_SHIFT) & ICH_LR_PRIORITY_MASK;
     lr_reg->pending   = lrv & ICH_LR_STATE_PENDING;
