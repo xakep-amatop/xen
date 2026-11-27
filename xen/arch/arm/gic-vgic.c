@@ -23,6 +23,24 @@
 
 static void gic_update_one_lr(struct vcpu *v, int i);
 
+static bool is_banked_ppi(const struct vcpu *v, const struct pending_irq *p)
+{
+    return p->irq >= NR_GIC_SGI && p->irq < NR_LOCAL_IRQS && !p->desc &&
+           v->domain->arch.vgic.version == GIC_V2;
+}
+
+void gic_sync_banked_ppi(struct vcpu *v, struct pending_irq *p)
+{
+    if ( is_banked_ppi(v, p) && !list_empty(&p->inflight) &&
+         test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
+    {
+        ASSERT(v == current);
+        /* CPU_ON can discard slots after an earlier guest run. */
+        if ( p->lr < gic_get_nr_lrs() && test_bit(p->lr, &this_cpu(lr_mask)) )
+            gic_update_one_lr(v, p->lr);
+    }
+}
+
 static inline void gic_set_lr(int lr, struct pending_irq *p,
                               unsigned int state)
 {
@@ -179,6 +197,15 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         return;
     }
 
+    if ( lr_val.pending && is_banked_ppi(v, p) &&
+         !test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) )
+    {
+        /* Keep pending in software until re-enable. EOI still needs active. */
+        set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+        lr_val.pending = false;
+        gic_hw_ops->write_lr(i, &lr_val);
+    }
+
     if ( lr_val.active )
     {
         set_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
@@ -220,7 +247,9 @@ static void gic_update_one_lr(struct vcpu *v, int i)
              test_bit(GIC_IRQ_GUEST_QUEUED, &p->status) &&
              !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
             gic_raise_guest_irq(v, irq, p->priority);
-        else {
+        else if ( !is_banked_ppi(v, p) ||
+                  !test_bit(GIC_IRQ_GUEST_QUEUED, &p->status) )
+        {
             list_del_init(&p->inflight);
             /*
              * Remove from inflight, then change physical affinity. It
