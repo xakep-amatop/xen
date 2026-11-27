@@ -323,17 +323,12 @@ static int gicv3_redist_wait_for_rwp(void)
     return gicv3_do_wait_for_rwp(GICD_RDIST_BASE, GICR_CTLR_RWP);
 }
 
-static void gicv3_wait_for_rwp(int irq)
+static int gicv3_wait_for_rwp(int irq)
 {
-    int ret;
-
     if ( irq < NR_LOCAL_IRQS )
-        ret = gicv3_redist_wait_for_rwp();
-    else
-        ret = gicv3_dist_wait_for_rwp();
+        return gicv3_redist_wait_for_rwp();
 
-    if ( ret )
-        dprintk(XENLOG_ERR, "RWP timeout\n");
+    return gicv3_dist_wait_for_rwp();
 }
 
 static unsigned int gicv3_get_cpu_from_mask(const cpumask_t *cpumask)
@@ -554,18 +549,17 @@ static void __iomem *get_addr_by_offset(struct irq_desc *irqd, uint32_t offset)
     return NULL;
 }
 
-static void gicv3_poke_irq(struct irq_desc *irqd, u32 offset, bool wait_for_rwp)
+static bool gicv3_poke_irq(struct irq_desc *irqd, u32 offset)
 {
     u32 mask = 1U << (irqd->irq % 32);
     void __iomem *addr = get_addr_by_offset(irqd, offset);
 
     if ( addr == NULL )
-        return;
+        return false;
 
     writel_relaxed(mask, addr);
 
-    if ( wait_for_rwp )
-        gicv3_wait_for_rwp(irqd->irq);
+    return true;
 }
 
 static bool gicv3_peek_irq(struct irq_desc *irqd, u32 offset)
@@ -581,12 +575,15 @@ static bool gicv3_peek_irq(struct irq_desc *irqd, u32 offset)
 
 static void gicv3_unmask_irq(struct irq_desc *irqd)
 {
-    gicv3_poke_irq(irqd, GICD_ISENABLER, false);
+    (void)gicv3_poke_irq(irqd, GICD_ISENABLER);
 }
 
-static void gicv3_mask_irq(struct irq_desc *irqd)
+static int gicv3_mask_irq(struct irq_desc *irqd)
 {
-    gicv3_poke_irq(irqd, GICD_ICENABLER, true);
+    if ( !gicv3_poke_irq(irqd, GICD_ICENABLER) )
+        return -EINVAL;
+
+    return gicv3_wait_for_rwp(irqd->irq);
 }
 
 static void gicv3_eoi_irq(struct irq_desc *irqd)
@@ -627,12 +624,12 @@ static void gicv3_set_active_state(struct irq_desc *irqd, bool active)
     if ( active )
     {
         set_bit(_IRQ_INPROGRESS, &irqd->status);
-        gicv3_poke_irq(irqd, GICD_ISACTIVER, false);
+        (void)gicv3_poke_irq(irqd, GICD_ISACTIVER);
     }
     else
     {
         clear_bit(_IRQ_INPROGRESS, &irqd->status);
-        gicv3_poke_irq(irqd, GICD_ICACTIVER, false);
+        (void)gicv3_poke_irq(irqd, GICD_ICACTIVER);
     }
 }
 
@@ -642,10 +639,10 @@ static void gicv3_set_pending_state(struct irq_desc *irqd, bool pending)
 
     if ( pending )
         /* The _IRQ_INPROGRESS bit will be set when the interrupt fires. */
-        gicv3_poke_irq(irqd, GICD_ISPENDR, false);
+        (void)gicv3_poke_irq(irqd, GICD_ISPENDR);
     else
         /* The _IRQ_INPROGRESS bit will remain unchanged. */
-        gicv3_poke_irq(irqd, GICD_ICPENDR, false);
+        (void)gicv3_poke_irq(irqd, GICD_ICPENDR);
 }
 
 static inline uint64_t gicv3_mpidr_to_affinity(int cpu)
@@ -1427,14 +1424,22 @@ static void gicv3_irq_enable(struct irq_desc *desc)
 static void gicv3_irq_disable(struct irq_desc *desc)
 {
     unsigned long flags;
+    int ret;
 
     ASSERT(spin_is_locked(&desc->lock));
 
     spin_lock_irqsave(&gicv3.lock, flags);
     /* Disable routing */
-    gicv3_mask_irq(desc);
-    set_bit(_IRQ_DISABLED, &desc->status);
+    ret = gicv3_mask_irq(desc);
+    if ( !ret )
+        set_bit(_IRQ_DISABLED, &desc->status);
     spin_unlock_irqrestore(&gicv3.lock, flags);
+
+    /* Shutdown can release the IRQ as soon as we return. */
+    if ( ret == -ETIMEDOUT )
+        panic("GICv3: %s RWP timeout masking IRQ %d on CPU%u\n",
+              desc->irq < NR_LOCAL_IRQS ? "GICR" : "GICD",
+              desc->irq, smp_processor_id());
 }
 
 static unsigned int gicv3_irq_startup(struct irq_desc *desc)
