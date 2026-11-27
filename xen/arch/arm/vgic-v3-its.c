@@ -862,26 +862,32 @@ static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
     unsigned long flags;
     struct pending_irq *p;
     struct vcpu *ovcpu, *nvcpu;
+    struct vits_itte *entry;
     uint32_t vlpi;
     int ret = -1;
 
     spin_lock(&its->its_lock);
     /* Check for a mapped LPI and get the LPI number. */
-    if ( !read_itte(its, devid, eventid, &ovcpu, &vlpi) )
+    entry = its_map_itte(its, devid, eventid);
+    if ( !entry )
         goto out_unlock;
+    if ( !its_resolve_itte(its, *entry, &ovcpu, &vlpi) )
+        goto out_put;
 
     if ( vlpi == INVALID_LPI )
-        goto out_unlock;
+        goto out_put;
 
     /* Check the new collection ID and get the new VCPU pointer */
     nvcpu = get_vcpu_from_collection(its, collid);
     if ( !nvcpu )
-        goto out_unlock;
+        goto out_put;
 
     p = gicv3_its_get_event_pending_irq(its->d, its->doorbell_address,
                                         devid, eventid);
     if ( unlikely(!p) )
-        goto out_unlock;
+        goto out_put;
+
+    its_store_itte(entry, collid, vlpi);
 
     /*
      * TODO: This relies on the VCPU being correct in the ITS tables.
@@ -905,12 +911,10 @@ static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
      * become easier with the introduction of a per-IRQ lock.
      */
 
-    /* Now store the new collection in the translation table. */
-    if ( !write_itte(its, devid, eventid, collid, vlpi) )
-        goto out_unlock;
-
     ret = 0;
 
+out_put:
+    its_unmap_table_entry(entry);
 out_unlock:
     spin_unlock(&its->its_lock);
 
