@@ -226,6 +226,17 @@ static paddr_t its_get_itte_address(struct virt_its *its,
     return DEV_TABLE_ITT_ADDR(itt) + evid * sizeof(struct vits_itte);
 }
 
+static bool its_resolve_itte(struct virt_its *its, struct vits_itte itte,
+                             struct vcpu **vcpu, uint32_t *vlpi)
+{
+    *vcpu = get_vcpu_from_collection(its, itte.collection);
+    if ( !*vcpu )
+        return false;
+
+    *vlpi = itte.vlpi;
+    return true;
+}
+
 /*
  * Queries the collection and device tables to get the vCPU and virtual
  * LPI number for a given guest event. This first accesses the guest memory
@@ -238,7 +249,6 @@ static bool read_itte(struct virt_its *its, uint32_t devid, uint32_t evid,
 {
     paddr_t addr;
     struct vits_itte itte;
-    struct vcpu *vcpu;
 
     ASSERT(spin_is_locked(&its->its_lock));
 
@@ -249,13 +259,20 @@ static bool read_itte(struct virt_its *its, uint32_t devid, uint32_t evid,
     if ( access_guest_memory_by_gpa(its->d, addr, &itte, sizeof(itte), false) )
         return false;
 
-    vcpu = get_vcpu_from_collection(its, itte.collection);
-    if ( !vcpu )
-        return false;
+    return its_resolve_itte(its, itte, vcpu_ptr, vlpi_ptr);
+}
 
-    *vcpu_ptr = vcpu;
-    *vlpi_ptr = itte.vlpi;
-    return true;
+/* Pin the destination before changing Xen's event state. */
+static struct vits_itte *its_map_itte(struct virt_its *its, uint32_t devid,
+                                      uint32_t evid)
+{
+    return its_map_table_entry(its, its_get_itte_address(its, devid, evid));
+}
+
+static void its_store_itte(struct vits_itte *entry, uint16_t collid,
+                           uint32_t vlpi)
+{
+    *entry = (struct vits_itte){ .vlpi = vlpi, .collection = collid };
 }
 
 /*
@@ -742,22 +759,30 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
     uint16_t collid = its_cmd_get_collection(cmdptr);
     struct pending_irq *pirq;
     struct vcpu *vcpu = NULL;
+    struct vits_itte *entry;
     int ret = -1;
 
     if ( its_cmd_get_command(cmdptr) == GITS_CMD_MAPI )
         intid = eventid;
 
     spin_lock(&its->its_lock);
+    entry = its_map_itte(its, devid, eventid);
+    if ( !entry )
+    {
+        spin_unlock(&its->its_lock);
+        return -EINVAL;
+    }
+
     /*
      * Check whether there is a valid existing mapping. If yes, behavior is
      * unpredictable, we choose to ignore this command here.
      * This makes sure we start with a pristine pending_irq below.
      */
-    if ( read_itte(its, devid, eventid, &vcpu, &_intid) &&
+    if ( its_resolve_itte(its, *entry, &vcpu, &_intid) &&
          _intid != INVALID_LPI )
     {
         spin_unlock(&its->its_lock);
-        return -1;
+        goto out;
     }
 
     /* Sanitize collection ID and interrupt ID */
@@ -765,14 +790,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
     if ( !vcpu || intid >= its->d->arch.vgic.nr_lpis )
     {
         spin_unlock(&its->its_lock);
-        return -1;
-    }
-
-    /* Enter the mapping in our virtual ITS tables. */
-    if ( !write_itte(its, devid, eventid, collid, intid) )
-    {
-        spin_unlock(&its->its_lock);
-        return -1;
+        goto out;
     }
 
     spin_unlock(&its->its_lock);
@@ -785,7 +803,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
     pirq = gicv3_assign_guest_event(its->d, its->doorbell_address,
                                     devid, eventid, intid);
     if ( !pirq )
-        goto out_remove_mapping;
+        goto out;
 
     vgic_init_pending_irq(pirq, intid);
 
@@ -814,7 +832,12 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
     write_unlock(&its->d->arch.vgic.pend_lpi_tree_lock);
 
     if ( !ret )
-        return 0;
+    {
+        spin_lock(&its->its_lock);
+        its_store_itte(entry, collid, intid);
+        spin_unlock(&its->its_lock);
+        goto out;
+    }
 
     /*
      * radix_tree_insert() returns an error either due to an internal
@@ -825,10 +848,8 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
 out_remove_host_entry:
     gicv3_remove_guest_event(its->d, its->doorbell_address, devid, eventid);
 
-out_remove_mapping:
-    spin_lock(&its->its_lock);
-    write_itte(its, devid, eventid, UNMAPPED_COLLECTION, INVALID_LPI);
-    spin_unlock(&its->its_lock);
+out:
+    its_unmap_table_entry(entry);
 
     return ret;
 }
