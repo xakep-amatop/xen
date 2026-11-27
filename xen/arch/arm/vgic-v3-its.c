@@ -151,19 +151,39 @@ static struct vcpu *get_vcpu_from_collection(struct virt_its *its,
     return its->d->vcpu[vcpu_id];
 }
 
-/* Set the address of an ITT for a given device ID. */
-static int its_set_itt_address(struct virt_its *its, uint32_t devid,
-                               paddr_t itt_address, uint32_t nr_bits)
+/*
+ * DTEs and ITTEs are naturally aligned and fit in one page. Keep writable
+ * guest RAM mapped while a command updates the corresponding Xen state.
+ */
+static void *its_map_table_entry(struct virt_its *its, paddr_t addr)
 {
-    paddr_t addr = get_baser_phys_addr(its->baser_dev);
-    dev_table_entry_t itt_entry = DEV_TABLE_ENTRY(itt_address, nr_bits);
+    p2m_type_t type;
+    struct page_info *page;
 
-    if ( devid >= its->max_devices )
-        return -ENOENT;
+    ASSERT(spin_is_locked(&its->its_lock));
 
-    return access_guest_memory_by_gpa(its->d,
-                                      addr + devid * sizeof(dev_table_entry_t),
-                                      &itt_entry, sizeof(itt_entry), true);
+    if ( addr == INVALID_PADDR )
+        return NULL;
+
+    page = get_page_from_gfn(its->d, paddr_to_pfn(addr), &type, P2M_ALLOC);
+    if ( !page )
+        return NULL;
+
+    if ( type != p2m_ram_rw )
+    {
+        put_page(page);
+        return NULL;
+    }
+
+    return __map_domain_page(page) + PAGE_OFFSET(addr);
+}
+
+static void its_unmap_table_entry(void *entry)
+{
+    struct page_info *page = mfn_to_page(domain_page_map_to_mfn(entry));
+
+    unmap_domain_page(entry);
+    put_page(page);
 }
 
 /*
@@ -656,11 +676,24 @@ static int its_handle_mapd(struct virt_its *its, uint64_t *cmdptr)
     unsigned int size = its_cmd_get_size(cmdptr) + 1;
     bool valid = its_cmd_get_validbit(cmdptr);
     paddr_t itt_addr = its_cmd_get_ittaddr(cmdptr);
+    dev_table_entry_t *entry;
+    paddr_t base;
     int ret;
 
     /* Sanitize the number of events. */
     if ( valid && (size > its->evid_bits) )
         return -1;
+
+    if ( devid >= its->max_devices )
+        return -ENOENT;
+
+    spin_lock(&its->its_lock);
+    base = get_baser_phys_addr(its->baser_dev);
+    entry = its_map_table_entry(its, base + devid * sizeof(*entry));
+    spin_unlock(&its->its_lock);
+
+    if ( !entry )
+        return -EINVAL;
 
     if ( !valid )
         /* Discard all events and remove pending LPIs. */
@@ -685,18 +718,19 @@ static int its_handle_mapd(struct virt_its *its, uint64_t *cmdptr)
                                          its->doorbell_address, devid,
                                          BIT(size, UL), valid);
         if ( ret && valid )
-            return ret;
+            goto out;
     }
 
     spin_lock(&its->its_lock);
 
-    if ( valid )
-        ret = its_set_itt_address(its, devid, itt_addr, size);
-    else
-        ret = its_set_itt_address(its, devid, INVALID_PADDR, 1);
+    write_atomic(entry, valid ? DEV_TABLE_ENTRY(itt_addr, size)
+                              : DEV_TABLE_ENTRY(INVALID_PADDR, 1));
 
     spin_unlock(&its->its_lock);
 
+    ret = 0;
+out:
+    its_unmap_table_entry(entry);
     return ret;
 }
 
