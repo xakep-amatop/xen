@@ -1253,10 +1253,16 @@ static int vgic_v3_its_mmio_write(struct vcpu *v, mmio_info_t *info,
         reg32 = ctlr;
         vreg_reg32_update(&reg32, r, info);
 
-        if ( ctlr ^ reg32 )
+        if ( (ctlr ^ reg32) & GITS_CTLR_ENABLE )
             its->enabled = vgic_v3_verify_its_status(its,
                                                      reg32 & GITS_CTLR_ENABLE);
         spin_unlock(&its->its_lock);
+
+        /* Commands queued while disabled become eligible on enable. */
+        if ( !(ctlr & GITS_CTLR_ENABLE) && its->enabled &&
+             vgic_its_handle_cmds(d, its) )
+            gdprintk(XENLOG_WARNING, "error handling ITS commands\n");
+
         spin_unlock(&its->vcmd_lock);
         return 1;
     }
