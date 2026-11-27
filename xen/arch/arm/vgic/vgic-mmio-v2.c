@@ -176,7 +176,7 @@ static void vgic_mmio_write_target(struct vcpu *vcpu,
         else
             irq->target_vcpu = NULL;
 
-        spin_unlock_irqrestore(&irq->irq_lock, flags);
+        vgic_queue_irq_unlock(vcpu->domain, irq, flags);
         vgic_put_irq(vcpu->domain, irq);
     }
 }

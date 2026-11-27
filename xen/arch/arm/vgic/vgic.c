@@ -298,6 +298,8 @@ retry:
          * not need to be inserted into an ap_list and there is also
          * no more work for us to do.
          */
+        /* The current owner folds any LR state before moving the IRQ. */
+        vcpu = irq->vcpu;
         spin_unlock_irqrestore(&irq->irq_lock, flags);
 
         /*
@@ -432,6 +434,7 @@ retry:
     list_for_each_entry_safe( irq, tmp, &vgic_cpu->ap_list_head, ap_list )
     {
         struct vcpu *target_vcpu, *vcpuA, *vcpuB;
+        bool moved;
 
         spin_lock(&irq->irq_lock);
 
@@ -500,7 +503,8 @@ retry:
          * In all cases, we cannot trust the list not to have
          * changed, so we restart from the beginning.
          */
-        if ( target_vcpu == vgic_target_oracle(irq) )
+        moved = target_vcpu == vgic_target_oracle(irq);
+        if ( moved )
         {
             struct vgic_cpu *new_cpu = &target_vcpu->arch.vgic;
 
@@ -512,6 +516,8 @@ retry:
         spin_unlock(&irq->irq_lock);
         spin_unlock(&vcpuB->arch.vgic.ap_list_lock);
         spin_unlock_irqrestore(&vcpuA->arch.vgic.ap_list_lock, flags);
+        if ( moved )
+            vcpu_kick(target_vcpu);
         goto retry;
     }
 
