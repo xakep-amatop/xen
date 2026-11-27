@@ -312,6 +312,7 @@ static int its_handle_mapc(struct virt_its *its, uint64_t *cmdptr)
 {
     uint32_t collid = its_cmd_get_collection(cmdptr);
     uint64_t rdbase = its_cmd_mask_field(cmdptr, 2, 16, 44);
+    int ret;
 
     if ( collid >= its->max_collections )
         return -1;
@@ -322,13 +323,13 @@ static int its_handle_mapc(struct virt_its *its, uint64_t *cmdptr)
     spin_lock(&its->its_lock);
 
     if ( its_cmd_get_validbit(cmdptr) )
-        its_set_collection(its, collid, rdbase);
+        ret = its_set_collection(its, collid, rdbase);
     else
-        its_set_collection(its, collid, UNMAPPED_COLLECTION);
+        ret = its_set_collection(its, collid, UNMAPPED_COLLECTION);
 
     spin_unlock(&its->its_lock);
 
-    return 0;
+    return ret;
 }
 
 /*
