@@ -23,18 +23,44 @@
 
 static void gic_update_one_lr(struct vcpu *v, int i);
 
-static inline void gic_set_lr(int lr, struct pending_irq *p,
-                              unsigned int state)
+static bool is_v2_sgi(const struct vcpu *v, unsigned int irq)
+{
+    return irq < NR_GIC_SGI && v->domain->arch.vgic.version == GIC_V2;
+}
+
+static inline void gic_set_lr(struct vcpu *v, int lr, struct pending_irq *p)
 {
     ASSERT(!local_irq_is_enabled());
 
+    /* A new occupant supersedes any outstanding sync for this slot. */
+    v->arch.vgic.sgi_sync &= ~BIT(lr, ULL);
     clear_bit(GIC_IRQ_GUEST_PRISTINE_LPI, &p->status);
+    clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
 
-    gic_hw_ops->update_lr(lr, p->irq, p->priority,
-                          p->desc ? p->desc->irq : INVALID_IRQ, state);
+    if ( is_v2_sgi(v, p->irq) )
+    {
+        uint8_t *sources = &v->arch.vgic.sgi_sources[p->irq];
+        struct gic_lr val = { .virq = p->irq, .pending = true,
+                              .priority = p->priority };
+
+        ASSERT(*sources);
+        val.virt.source = ffs(*sources) - 1;
+        *sources &= ~BIT(val.virt.source, U);
+        if ( *sources )
+        {
+            set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+            val.virt.eoi = true;
+        }
+        if ( gic_hw_version() == GIC_V2 )
+            val.priority = GIC_PRI_TO_GUEST(val.priority);
+        gic_hw_ops->write_lr(lr, &val);
+    }
+    else
+        gic_hw_ops->update_lr(lr, p->irq, p->priority,
+                              p->desc ? p->desc->irq : INVALID_IRQ,
+                              GICH_LR_PENDING);
 
     set_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
-    clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
     p->lr = lr;
 }
 
@@ -142,7 +168,7 @@ void gic_raise_guest_irq(struct vcpu *v, unsigned int virtual_irq,
 
         if (i < nr_lrs) {
             set_bit(i, &this_cpu(lr_mask));
-            gic_set_lr(i, p, GICH_LR_PENDING);
+            gic_set_lr(v, i, p);
             return;
         }
     }
@@ -158,6 +184,17 @@ static void gic_update_one_lr(struct vcpu *v, int i)
 
     ASSERT(spin_is_locked(&v->arch.vgic.lock));
     ASSERT(!local_irq_is_enabled());
+
+    if ( v->arch.vgic.sgi_sync & BIT(i, ULL) )
+    {
+        v->arch.vgic.sgi_sync &= ~BIT(i, ULL);
+        if ( !test_bit(i, &this_cpu(lr_mask)) )
+        {
+            /* CPU_ON discarded this slot while the LRs were saved. */
+            gic_hw_ops->clear_lr(i);
+            return;
+        }
+    }
 
     gic_hw_ops->read_lr(i, &lr_val);
     irq = lr_val.virq;
@@ -177,6 +214,36 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         clear_bit(i, &this_cpu(lr_mask));
 
         return;
+    }
+
+    if ( is_v2_sgi(v, irq) )
+    {
+        uint8_t *sources = &v->arch.vgic.sgi_sources[irq];
+
+        if ( !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) || p->lr != i )
+        {
+            /* The vCPU was reset before its old LR mask was saved. */
+            gic_hw_ops->clear_lr(i);
+            clear_bit(i, &this_cpu(lr_mask));
+            return;
+        }
+        if ( lr_val.active || lr_val.pending )
+        {
+            /* Coalesce a repeat only while this sender is still pending. */
+            if ( lr_val.pending )
+                *sources &= ~BIT(lr_val.virt.source, U);
+            if ( !*sources )
+                clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+            if ( lr_val.active )
+                set_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
+            if ( *sources && !lr_val.virt.eoi )
+            {
+                /* One LR has one source. Refill it after deactivation. */
+                lr_val.virt.eoi = true;
+                gic_hw_ops->write_lr(i, &lr_val);
+            }
+            return;
+        }
     }
 
     if ( lr_val.active )
@@ -206,9 +273,8 @@ static void gic_update_one_lr(struct vcpu *v, int i)
     }
     else
     {
-#ifdef CONFIG_DEBUG
-        gic_hw_ops->clear_lr(i);
-#endif
+        if ( IS_ENABLED(CONFIG_DEBUG) || (!lr_val.hw_status && lr_val.virt.eoi) )
+            gic_hw_ops->clear_lr(i);
         clear_bit(i, &this_cpu(lr_mask));
 
         if ( p->desc != NULL )
@@ -220,7 +286,8 @@ static void gic_update_one_lr(struct vcpu *v, int i)
              test_bit(GIC_IRQ_GUEST_QUEUED, &p->status) &&
              !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
             gic_raise_guest_irq(v, irq, p->priority);
-        else {
+        else if ( !is_v2_sgi(v, irq) || !v->arch.vgic.sgi_sources[irq] )
+        {
             list_del_init(&p->inflight);
             /*
              * Remove from inflight, then change physical affinity. It
@@ -273,6 +340,10 @@ static void gic_restore_pending_irqs(struct vcpu *v)
 
     spin_lock(&v->arch.vgic.lock);
 
+    /* A sender may have arrived while this vCPU's LRs were saved. */
+    for_each_set_bit ( slot, v->arch.vgic.sgi_sync )
+        gic_update_one_lr(v, slot);
+
     if ( list_empty(&v->arch.vgic.lr_pending) )
         goto out;
 
@@ -297,6 +368,14 @@ static void gic_restore_pending_irqs(struct vcpu *v)
 
 found:
             lr = p_r->lr;
+            if ( is_v2_sgi(v, p_r->irq) )
+            {
+                struct gic_lr val;
+
+                gic_hw_ops->read_lr(lr, &val);
+                ASSERT(val.pending && !val.active);
+                v->arch.vgic.sgi_sources[p_r->irq] |= BIT(val.virt.source, U);
+            }
             p_r->lr = GIC_INVALID_LR;
             set_bit(GIC_IRQ_GUEST_QUEUED, &p_r->status);
             clear_bit(GIC_IRQ_GUEST_VISIBLE, &p_r->status);
@@ -304,7 +383,7 @@ found:
             inflight_r = &p_r->inflight;
         }
 
-        gic_set_lr(lr, p, GICH_LR_PENDING);
+        gic_set_lr(v, lr, p);
         list_del_init(&p->lr_queue);
         set_bit(lr, &this_cpu(lr_mask));
 
@@ -325,6 +404,19 @@ void gic_clear_pending_irqs(struct vcpu *v)
     ASSERT(spin_is_locked(&v->arch.vgic.lock));
 
     v->arch.lr_mask = 0;
+    if ( v->domain->arch.vgic.version == GIC_V2 )
+    {
+        for ( unsigned int irq = 0; irq < NR_GIC_SGI; ++irq )
+        {
+            p = &v->arch.vgic.pending_irqs[irq];
+            if ( test_and_clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
+                v->arch.vgic.sgi_sync |= BIT(p->lr, ULL);
+            clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+            clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
+            p->lr = GIC_INVALID_LR;
+            v->arch.vgic.sgi_sources[irq] = 0;
+        }
+    }
     list_for_each_entry_safe ( p, t, &v->arch.vgic.lr_pending, lr_queue )
         gic_remove_from_lr_pending(v, p);
 }

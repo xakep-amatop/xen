@@ -204,6 +204,11 @@ struct vgic_cpu {
     struct pending_irq pending_irqs[32];
     struct vgic_irq_rank *private_irqs;
 
+    /* GICv2 SGI senders waiting outside the LRs, protected by lock. */
+    uint8_t sgi_sources[NR_GIC_SGI];
+    /* LR slots to reconcile before this vCPU re-enters the guest. */
+    uint64_t sgi_sync;
+
     /* This list is ordered by IRQ priority and it is used to keep
      * track of the IRQs that the VGIC injected into the guest.
      * Depending on the availability of LR registers, the IRQs might
