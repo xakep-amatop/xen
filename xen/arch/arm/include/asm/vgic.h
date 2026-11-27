@@ -142,7 +142,8 @@ struct vgic_dist {
      * rank order.
      */
     spinlock_t lock;
-    uint32_t ctlr;
+    /* The guest has one interrupt group. LR and wakeup paths sample this. */
+    bool enabled;
     int nr_spis; /* Number of SPIs */
     /*
      * Bitmap of allocated IRQs with the following index mapping:
@@ -220,6 +221,8 @@ struct vgic_cpu {
      * lr_pending is a subset of vgic.inflight_irqs. */
     struct list_head lr_pending;
     spinlock_t lock;
+    /* Reconcile resident LRs on the owner after a distributor transition. */
+    bool dist_update;
 
     /* GICv3: redistributor base and flags for this vCPU */
     paddr_t rdist_base;
@@ -315,6 +318,7 @@ static inline paddr_t vgic_dist_base(const struct vgic_dist *vgic)
 
 
 extern struct vcpu *vgic_get_target_vcpu(struct vcpu *v, unsigned int virq);
+void vgic_set_dist_enabled(struct vcpu *v, bool enabled);
 extern void vgic_remove_irq_from_queues(struct vcpu *v, struct pending_irq *p);
 extern void gic_remove_from_lr_pending(struct vcpu *v, struct pending_irq *p);
 extern void vgic_init_pending_irq(struct pending_irq *p, unsigned int virq);

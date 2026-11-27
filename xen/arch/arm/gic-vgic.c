@@ -136,7 +136,8 @@ void gic_raise_guest_irq(struct vcpu *v, unsigned int virtual_irq,
         /* An unmapped LPI does not need to be raised. */
         return;
 
-    if ( v == current && list_empty(&v->arch.vgic.lr_pending) )
+    if ( v == current && read_atomic(&v->domain->arch.vgic.enabled) &&
+         list_empty(&v->arch.vgic.lr_pending) )
     {
         i = gic_find_unused_lr(v, p, 0);
 
@@ -155,6 +156,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
     struct pending_irq *p;
     int irq;
     struct gic_lr lr_val;
+    bool enabled;
 
     ASSERT(spin_is_locked(&v->arch.vgic.lock));
     ASSERT(!local_irq_is_enabled());
@@ -179,10 +181,33 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         return;
     }
 
+    enabled = read_atomic(&v->domain->arch.vgic.enabled);
+    if ( !enabled && lr_val.pending )
+    {
+        /* Keep pending in software until the group is enabled again. */
+        set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+        if ( !lr_val.active )
+        {
+            /* A mapped IRQ stays physically active until the guest EOI. */
+            gic_hw_ops->clear_lr(i);
+            clear_bit(i, &this_cpu(lr_mask));
+            clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
+            clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
+            p->lr = GIC_INVALID_LR;
+            if ( test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) )
+                gic_add_to_lr_pending(v, p);
+            return;
+        }
+
+        /* Leave the active instance in the LR for guest deactivation. */
+        lr_val.pending = false;
+        gic_hw_ops->write_lr(i, &lr_val);
+    }
+
     if ( lr_val.active )
     {
         set_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
-        if ( test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
+        if ( enabled && test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
              test_and_clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status) )
         {
             if ( p->desc == NULL )
@@ -216,10 +241,12 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
         clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
         p->lr = GIC_INVALID_LR;
-        if ( test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
-             test_bit(GIC_IRQ_GUEST_QUEUED, &p->status) &&
+        if ( test_bit(GIC_IRQ_GUEST_QUEUED, &p->status) &&
              !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
-            gic_raise_guest_irq(v, irq, p->priority);
+        {
+            if ( test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) )
+                gic_raise_guest_irq(v, irq, p->priority);
+        }
         else {
             list_del_init(&p->inflight);
             /*
@@ -271,7 +298,15 @@ static void gic_restore_pending_irqs(struct vcpu *v)
 
     spin_lock(&v->arch.vgic.lock);
 
-    if ( list_empty(&v->arch.vgic.lr_pending) )
+    if ( v->arch.vgic.dist_update )
+    {
+        v->arch.vgic.dist_update = false;
+        for_each_set_bit ( i, this_cpu(lr_mask) )
+            gic_update_one_lr(v, i);
+    }
+
+    if ( !read_atomic(&v->domain->arch.vgic.enabled) ||
+         list_empty(&v->arch.vgic.lr_pending) )
         goto out;
 
     inflight_r = &v->arch.vgic.inflight_irqs;
@@ -349,6 +384,9 @@ int vgic_vcpu_pending_irq(struct vcpu *v)
     /* We rely on reading the VMCR, which is only accessible locally. */
     ASSERT(v == current);
 
+    if ( !read_atomic(&v->domain->arch.vgic.enabled) )
+        return 0;
+
     mask_priority = gic_hw_ops->read_vmcr_priority();
     active_priority = find_first_bit(&apr, 32);
 
@@ -383,7 +421,8 @@ void vgic_sync_to_lrs(void)
 
     gic_restore_pending_irqs(current);
 
-    if ( !list_empty(&current->arch.vgic.lr_pending) && lr_all_full() )
+    if ( read_atomic(&current->domain->arch.vgic.enabled) &&
+         !list_empty(&current->arch.vgic.lr_pending) && lr_all_full() )
         gic_hw_ops->update_hcr_status(GICH_HCR_UIE, true);
 }
 
