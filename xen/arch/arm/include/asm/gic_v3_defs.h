@@ -230,8 +230,8 @@
 #define ICH_LR_HW                    (1ULL << 61)
 
 #define ICH_VTR_NRLRGS               0xf
-#define ICH_VTR_PRIBITS_MASK         0x7
-#define ICH_VTR_PRIBITS_SHIFT        29
+#define ICH_VTR_PREBITS_MASK         GENMASK(28, 26)
+#define ICH_VTR_PRIBITS_MASK         GENMASK(31, 29)
 
 #define ICH_SGI_IRQMODE_SHIFT        40
 #define ICH_SGI_IRQMODE_MASK         0x1

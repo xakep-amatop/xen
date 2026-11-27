@@ -39,7 +39,7 @@ static struct {
     struct rdist_region *rdist_regions;
     uint32_t  rdist_stride;
     unsigned int rdist_count; /* Number of rdist regions count */
-    unsigned int nr_priorities;
+    unsigned int nr_aprs;     /* Active priority registers per group */
     spinlock_t lock;
 } gicv3;
 
@@ -356,19 +356,19 @@ static unsigned int gicv3_get_cpu_from_mask(const cpumask_t *cpumask)
 
 static void restore_aprn_regs(const union gic_state_data *d)
 {
-    /* Write APRn register based on number of priorities
-       platform has implemented */
-    switch ( gicv3.nr_priorities )
+    switch ( gicv3.nr_aprs )
     {
-    case 7:
+    case 4:
+        WRITE_SYSREG(d->v3.apr0[3], ICH_AP0R3_EL2);
+        WRITE_SYSREG(d->v3.apr1[3], ICH_AP1R3_EL2);
         WRITE_SYSREG(d->v3.apr0[2], ICH_AP0R2_EL2);
         WRITE_SYSREG(d->v3.apr1[2], ICH_AP1R2_EL2);
-        /* Fall through */
-    case 6:
+        fallthrough;
+    case 2:
         WRITE_SYSREG(d->v3.apr0[1], ICH_AP0R1_EL2);
         WRITE_SYSREG(d->v3.apr1[1], ICH_AP1R1_EL2);
-        /* Fall through */
-    case 5:
+        fallthrough;
+    case 1:
         WRITE_SYSREG(d->v3.apr0[0], ICH_AP0R0_EL2);
         WRITE_SYSREG(d->v3.apr1[0], ICH_AP1R0_EL2);
         break;
@@ -379,19 +379,19 @@ static void restore_aprn_regs(const union gic_state_data *d)
 
 static void save_aprn_regs(union gic_state_data *d)
 {
-    /* Read APRn register based on number of priorities
-       platform has implemented */
-    switch ( gicv3.nr_priorities )
+    switch ( gicv3.nr_aprs )
     {
-    case 7:
+    case 4:
+        d->v3.apr0[3] = READ_SYSREG(ICH_AP0R3_EL2);
+        d->v3.apr1[3] = READ_SYSREG(ICH_AP1R3_EL2);
         d->v3.apr0[2] = READ_SYSREG(ICH_AP0R2_EL2);
         d->v3.apr1[2] = READ_SYSREG(ICH_AP1R2_EL2);
-        /* Fall through */
-    case 6:
+        fallthrough;
+    case 2:
         d->v3.apr0[1] = READ_SYSREG(ICH_AP0R1_EL2);
         d->v3.apr1[1] = READ_SYSREG(ICH_AP1R1_EL2);
-        /* Fall through */
-    case 5:
+        fallthrough;
+    case 1:
         d->v3.apr0[0] = READ_SYSREG(ICH_AP0R0_EL2);
         d->v3.apr1[0] = READ_SYSREG(ICH_AP1R0_EL2);
         break;
@@ -1063,12 +1063,33 @@ static void gicv3_cpu_disable(void)
     isb();
 }
 
-static void gicv3_hyp_init(void)
+static int gicv3_hyp_init(void)
 {
     register_t vtr;
     uint8_t hw_nr_lrs;
+    unsigned int prebits, pribits, nr_aprs;
 
     vtr = READ_SYSREG(ICH_VTR_EL2);
+    pribits = MASK_EXTR(vtr, ICH_VTR_PRIBITS_MASK) + 1;
+    if ( pribits < 5 || pribits > 7 )
+        panic("GICv3: Invalid number of priority bits\n");
+
+    prebits = MASK_EXTR(vtr, ICH_VTR_PREBITS_MASK) + 1;
+    if ( prebits < 5 || prebits > pribits )
+        panic("GICv3: Invalid number of preemption bits\n");
+
+    /* A vCPU must have the same APR layout on every CPU it can run on. */
+    nr_aprs = 1U << (prebits - 5);
+    if ( !gicv3.nr_aprs )
+        gicv3.nr_aprs = nr_aprs;
+    else if ( gicv3.nr_aprs != nr_aprs )
+    {
+        printk(XENLOG_ERR "GICv3: CPU%u has %u APRs per group, expected %u\n",
+               smp_processor_id(), nr_aprs, gicv3.nr_aprs);
+        gicv3_cpu_disable();
+        return -ENODEV;
+    }
+
     hw_nr_lrs = (vtr & ICH_VTR_NRLRGS) + 1;
 
     if ( CONFIG_GICV3_NR_LRS && CONFIG_GICV3_NR_LRS > hw_nr_lrs )
@@ -1099,14 +1120,10 @@ static void gicv3_hyp_init(void)
     default: BUG();
     }
 
-    gicv3.nr_priorities = ((vtr >> ICH_VTR_PRIBITS_SHIFT) &
-                          ICH_VTR_PRIBITS_MASK) + 1;
-
-    if ( !((gicv3.nr_priorities > 4) && (gicv3.nr_priorities < 8)) )
-        panic("GICv3: Invalid number of priority bits\n");
-
     WRITE_SYSREG(ICH_VMCR_EOI | ICH_VMCR_VENG1, ICH_VMCR_EL2);
     WRITE_SYSREG(GICH_HCR_EN, ICH_HCR_EL2);
+
+    return 0;
 }
 
 /* Set up the per-CPU parts of the GIC for a secondary CPU */
@@ -1120,7 +1137,7 @@ static int gicv3_secondary_cpu_init(void)
     if ( res )
         goto out;
 
-    gicv3_hyp_init();
+    res = gicv3_hyp_init();
 
 out:
     spin_unlock(&gicv3.lock);
@@ -1375,28 +1392,21 @@ static unsigned int gicv3_read_vmcr_priority(void)
 /* Only support reading GRP1 APRn registers */
 static unsigned int gicv3_read_apr(int apr_reg)
 {
-    register_t apr;
+    ASSERT((unsigned int)apr_reg < gicv3.nr_aprs);
 
     switch ( apr_reg )
     {
     case 0:
-        ASSERT(gicv3.nr_priorities > 4 && gicv3.nr_priorities < 8);
-        apr = READ_SYSREG(ICH_AP1R0_EL2);
-        break;
+        return READ_SYSREG(ICH_AP1R0_EL2);
     case 1:
-        ASSERT(gicv3.nr_priorities > 5 && gicv3.nr_priorities < 8);
-        apr = READ_SYSREG(ICH_AP1R1_EL2);
-        break;
+        return READ_SYSREG(ICH_AP1R1_EL2);
     case 2:
-        ASSERT(gicv3.nr_priorities > 6 && gicv3.nr_priorities < 8);
-        apr = READ_SYSREG(ICH_AP1R2_EL2);
-        break;
+        return READ_SYSREG(ICH_AP1R2_EL2);
+    case 3:
+        return READ_SYSREG(ICH_AP1R3_EL2);
     default:
         BUG();
     }
-
-    /* Number of priority levels do not exceed 32bit. */
-    return apr;
 }
 
 static bool gicv3_read_pending_state(struct irq_desc *irqd)
@@ -2506,7 +2516,7 @@ static int __init gicv3_init(void)
     if ( res )
         goto out;
 
-    gicv3_hyp_init();
+    res = gicv3_hyp_init();
 
 #ifdef CONFIG_SYSTEM_SUSPEND
     gicv3_alloc_context();
