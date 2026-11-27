@@ -680,6 +680,10 @@ void vgic_set_irqs_pending(struct vcpu *v, uint32_t r, unsigned int rank)
     }
 }
 
+static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
+                                 unsigned int virq, bool level,
+                                 unsigned int source);
+
 bool vgic_to_sgi(struct vcpu *v, register_t sgir, enum gic_sgi_mode irqmode,
                  int virq, const struct sgi_target *target)
 {
@@ -707,21 +711,21 @@ bool vgic_to_sgi(struct vcpu *v, register_t sgir, enum gic_sgi_mode irqmode,
                         sgir, target->list, vcpuid);
                 continue;
             }
-            vgic_inject_irq(d, d->vcpu[vcpuid], virq, true);
+            vgic_inject_irq_from(d, d->vcpu[vcpuid], virq, true, v->vcpu_id);
         }
         break;
     case SGI_TARGET_OTHERS:
         perfc_incr(vgic_sgi_others);
         for ( unsigned int i = 0; i < d->max_vcpus; i++ )
         {
-            if ( i != current->vcpu_id && d->vcpu[i] != NULL &&
+            if ( i != v->vcpu_id && d->vcpu[i] != NULL &&
                  is_vcpu_online(d->vcpu[i]) )
-                vgic_inject_irq(d, d->vcpu[i], virq, true);
+                vgic_inject_irq_from(d, d->vcpu[i], virq, true, v->vcpu_id);
         }
         break;
     case SGI_TARGET_SELF:
         perfc_incr(vgic_sgi_self);
-        vgic_inject_irq(d, current, virq, true);
+        vgic_inject_irq_from(d, v, virq, true, v->vcpu_id);
         break;
     default:
         gprintk(XENLOG_WARNING,
@@ -785,8 +789,9 @@ void vgic_remove_irq_from_queues(struct vcpu *v, struct pending_irq *p)
     gic_remove_from_lr_pending(v, p);
 }
 
-void vgic_inject_irq(struct domain *d, struct vcpu *v, unsigned int virq,
-                     bool level)
+static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
+                                 unsigned int virq, bool level,
+                                 unsigned int source)
 {
     uint8_t priority;
     struct pending_irq *iter, *n;
@@ -824,6 +829,13 @@ void vgic_inject_irq(struct domain *d, struct vcpu *v, unsigned int virq,
         return;
     }
 
+    if ( virq < NR_GIC_SGI && d->arch.vgic.version == GIC_V2 )
+    {
+        ASSERT(source < 8);
+        v->arch.vgic.sgi_sources[virq] |= BIT(source, U);
+        if ( test_bit(GIC_IRQ_GUEST_VISIBLE, &n->status) )
+            v->arch.vgic.sgi_sync |= BIT(n->lr, ULL);
+    }
     set_bit(GIC_IRQ_GUEST_QUEUED, &n->status);
 
     if ( !list_empty(&n->inflight) )
@@ -855,6 +867,12 @@ out:
     vcpu_kick(v);
 
     return;
+}
+
+void vgic_inject_irq(struct domain *d, struct vcpu *v, unsigned int virq,
+                     bool level)
+{
+    vgic_inject_irq_from(d, v, virq, level, 0);
 }
 
 bool vgic_evtchn_irq_pending(struct vcpu *v)
