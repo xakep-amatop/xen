@@ -799,6 +799,10 @@ int gicv3_its_map_guest_device(struct domain *d,
     if ( host_devid >= BIT(hw_its->devid_bits, UL) )
         return -EINVAL;
 
+    /* The rounded power-of-two count must fit in its_device.eventids. */
+    if ( !nr_events || nr_events > BIT(31, UL) )
+        return -EINVAL;
+
     /*
      * The ITS requires the number of events to be a power of 2. We allocate
      * events and LPIs in chunks of LPI_BLOCK (=32), so make sure we
@@ -809,7 +813,7 @@ int gicv3_its_map_guest_device(struct domain *d,
     nr_events = BIT(fls(nr_events - 1), UL);
     if ( nr_events < LPI_BLOCK )
         nr_events = LPI_BLOCK;
-    if ( nr_events >= BIT(hw_its->evid_bits, UL) )
+    if ( nr_events > BIT(hw_its->evid_bits, UL) )
         return -EINVAL;
 
     /* check for already existing mappings */
