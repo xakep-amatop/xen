@@ -293,10 +293,9 @@ static void gicv3_enable_sre(void)
 }
 
 /* Wait for completion of a distributor/redistributor change */
-static void gicv3_do_wait_for_rwp(void __iomem *base, uint32_t rwp_bit)
+static int gicv3_do_wait_for_rwp(void __iomem *base, uint32_t rwp_bit)
 {
     uint32_t val;
-    bool timeout = false;
     s_time_t deadline = NOW() + MILLISECS(1000);
 
     do {
@@ -306,36 +305,35 @@ static void gicv3_do_wait_for_rwp(void __iomem *base, uint32_t rwp_bit)
          */
         val = readl_relaxed(base + GICD_CTLR);
         if ( !(val & rwp_bit) )
-            break;
+            return 0;
         if ( NOW() > deadline )
-        {
-            timeout = true;
-            break;
-        }
+            return -ETIMEDOUT;
         cpu_relax();
         udelay(1);
     } while ( 1 );
-
-    if ( timeout )
-        dprintk(XENLOG_ERR, "RWP timeout\n");
 }
 
-static void gicv3_dist_wait_for_rwp(void)
+static int gicv3_dist_wait_for_rwp(void)
 {
-    gicv3_do_wait_for_rwp(GICD, GICD_CTLR_RWP);
+    return gicv3_do_wait_for_rwp(GICD, GICD_CTLR_RWP);
 }
 
-static void gicv3_redist_wait_for_rwp(void)
+static int gicv3_redist_wait_for_rwp(void)
 {
-    gicv3_do_wait_for_rwp(GICD_RDIST_BASE, GICR_CTLR_RWP);
+    return gicv3_do_wait_for_rwp(GICD_RDIST_BASE, GICR_CTLR_RWP);
 }
 
 static void gicv3_wait_for_rwp(int irq)
 {
+    int ret;
+
     if ( irq < NR_LOCAL_IRQS )
-         gicv3_redist_wait_for_rwp();
+        ret = gicv3_redist_wait_for_rwp();
     else
-         gicv3_dist_wait_for_rwp();
+        ret = gicv3_dist_wait_for_rwp();
+
+    if ( ret )
+        dprintk(XENLOG_ERR, "RWP timeout\n");
 }
 
 static unsigned int gicv3_get_cpu_from_mask(const cpumask_t *cpumask)
@@ -766,13 +764,13 @@ static void __init gicv3_dist_espi_common_init(uint32_t type)
         writel_relaxed(GENMASK(31, 0), GICD + GICD_IGROUPRnE + (i / 32) * 4);
 }
 
-static void __init gicv3_dist_init(void)
+static int __init gicv3_dist_init(void)
 {
     uint32_t type;
     uint32_t ctlr;
     uint64_t affinity;
     unsigned int nr_lines;
-    int i;
+    int i, ret;
 
     /*
      * Disable the distributor without clearing ARE_NS. The GIC architecture
@@ -815,7 +813,12 @@ static void __init gicv3_dist_init(void)
 
     gicv3_dist_espi_common_init(type);
 
-    gicv3_dist_wait_for_rwp();
+    ret = gicv3_dist_wait_for_rwp();
+    if ( ret )
+    {
+        printk(XENLOG_ERR "GICv3: Distributor RWP timeout\n");
+        return ret;
+    }
 
     /* Turn on the distributor */
     writel_relaxed(GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1A |
@@ -830,6 +833,8 @@ static void __init gicv3_dist_init(void)
         writeq_relaxed_non_atomic(affinity, GICD + GICD_IROUTER + i * 8);
 
     gicv3_dist_espi_init_aff(affinity);
+
+    return 0;
 }
 
 static int gicv3_enable_redist(void)
@@ -1029,7 +1034,13 @@ static int gicv3_cpu_init(void)
     /* Configure SGIs/PPIs as non-secure Group-1 */
     writel_relaxed(GENMASK(31, 0), GICD_RDIST_SGI_BASE + GICR_IGROUPR0);
 
-    gicv3_redist_wait_for_rwp();
+    ret = gicv3_redist_wait_for_rwp();
+    if ( ret )
+    {
+        printk(XENLOG_ERR "GICv3: CPU%u redistributor RWP timeout\n",
+               smp_processor_id());
+        return ret;
+    }
 
     /* Enable system registers */
     gicv3_enable_sre();
@@ -2033,7 +2044,9 @@ static int __init gicv3_init(void)
 
     spin_lock(&gicv3.lock);
 
-    gicv3_dist_init();
+    res = gicv3_dist_init();
+    if ( res )
+        goto out;
 
     if ( gic_dist_supports_lpis() )
     {
