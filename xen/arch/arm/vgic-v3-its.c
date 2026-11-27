@@ -445,6 +445,11 @@ static void update_lpi_vgic_status(struct vcpu *v, struct pending_irq *p)
         gic_remove_from_lr_pending(v, p);
 }
 
+static bool vits_lpi_in_range(const struct domain *d, uint32_t intid)
+{
+    return is_lpi(intid) && intid - LPI_OFFSET < d->arch.vgic.nr_lpis;
+}
+
 static int its_handle_inv(struct virt_its *its, uint64_t *cmdptr)
 {
     struct domain *d = its->d;
@@ -471,7 +476,7 @@ static int its_handle_inv(struct virt_its *its, uint64_t *cmdptr)
     if ( !read_itte(its, devid, eventid, &vcpu, &vlpi) )
         goto out_unlock_its;
 
-    if ( vlpi == INVALID_LPI )
+    if ( !vits_lpi_in_range(d, vlpi) )
         goto out_unlock_its;
 
     p = gicv3_its_get_event_pending_irq(d, its->doorbell_address,
@@ -510,7 +515,7 @@ static int its_handle_invall(struct virt_its *its, uint64_t *cmdptr)
     uint32_t collid = its_cmd_get_collection(cmdptr);
     struct vcpu *vcpu;
     struct pending_irq *pirqs[16];
-    uint64_t vlpi = 0;          /* 64-bit to catch overflows */
+    unsigned long next_lpi = LPI_OFFSET;
     unsigned int nr_lpis, i;
     unsigned long flags;
     int ret = 0;
@@ -548,16 +553,27 @@ static int its_handle_invall(struct virt_its *its, uint64_t *cmdptr)
         int err;
 
         nr_lpis = radix_tree_gang_lookup(&its->d->arch.vgic.pend_lpi_tree,
-                                         (void **)pirqs, vlpi,
+                                         (void **)pirqs, next_lpi,
                                          ARRAY_SIZE(pirqs));
 
         for ( i = 0; i < nr_lpis; i++ )
         {
+            uint32_t intid = read_atomic(&pirqs[i]->irq);
+
+            /* The gang lookup returns values, not their radix tree keys. */
+            if ( intid < next_lpi || !vits_lpi_in_range(its->d, intid) )
+            {
+                ret = -EINVAL;
+                goto out;
+            }
+
+            /* Advance past every key, including those on other vCPUs. */
+            next_lpi = (unsigned long)intid + 1;
+
             /* We only care about LPIs on our VCPU. */
             if ( pirqs[i]->lpi_vcpu_id != vcpu->vcpu_id )
                 continue;
 
-            vlpi = pirqs[i]->irq;
             /* If that fails for a single LPI, carry on to handle the rest. */
             err = update_lpi_property(its->d, pirqs[i]);
             if ( !err )
@@ -565,14 +581,9 @@ static int its_handle_invall(struct virt_its *its, uint64_t *cmdptr)
             else
                 ret = err;
         }
-    /*
-     * Loop over the next gang of pending_irqs until we reached the end of
-     * a (fully populated) tree or the lookup function returns less LPIs than
-     * it has been asked for.
-     */
-    } while ( (++vlpi < its->d->arch.vgic.nr_lpis) &&
-              (nr_lpis == ARRAY_SIZE(pirqs)) );
+    } while ( nr_lpis == ARRAY_SIZE(pirqs) );
 
+out:
     read_unlock(&its->d->arch.vgic.pend_lpi_tree_lock);
     spin_unlock_irqrestore(&vcpu->arch.vgic.lock, flags);
 
@@ -731,7 +742,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
 
     /* Sanitize collection ID and interrupt ID */
     vcpu = get_vcpu_from_collection(its, collid);
-    if ( !vcpu || intid >= its->d->arch.vgic.nr_lpis )
+    if ( !vcpu || !vits_lpi_in_range(its->d, intid) )
     {
         spin_unlock(&its->its_lock);
         return -1;
