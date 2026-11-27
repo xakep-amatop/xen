@@ -17,6 +17,7 @@
 #include <xen/rbtree.h>
 #include <xen/sched.h>
 #include <xen/sizes.h>
+#include <xen/vmap.h>
 #include <asm/gic.h>
 #include <asm/gic_v3_defs.h>
 #include <asm/gic_v3_its.h>
@@ -616,15 +617,32 @@ static int gicv3_disable_its(struct host_its *hw_its)
 
 static int __init gicv3_its_prepare_single_its(struct host_its *hw_its)
 {
+    uint32_t rev;
     int ret;
+
+    if ( hw_its->size < GITS_PIDR2 + sizeof(rev) )
+        return -EINVAL;
 
     hw_its->its_base = ioremap_nocache(hw_its->addr, hw_its->size);
     if ( !hw_its->its_base )
         return -ENOMEM;
 
-    ret = gicv3_disable_its(hw_its);
+    rev = readl_relaxed(hw_its->its_base + GITS_PIDR2) & GIC_PIDR2_ARCH_MASK;
+    if ( rev != GIC_PIDR2_ARCH_GICv3 && rev != GIC_PIDR2_ARCH_GICv4 )
+    {
+        printk(XENLOG_ERR "ITS@%"PRIpaddr": Unrecognized PIDR2 revision %#x\n",
+               hw_its->addr, rev);
+        ret = -ENODEV;
+    }
+    else
+        ret = gicv3_disable_its(hw_its);
+
     if ( ret )
+    {
+        iounmap(hw_its->its_base);
+        hw_its->its_base = NULL;
         return ret;
+    }
 
     gicv3_its_collect_quirks(hw_its);
 
