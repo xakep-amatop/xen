@@ -23,6 +23,7 @@
 #include <asm/mmio.h>
 #include <asm/gic.h>
 #include <asm/gic_v3_defs.h>
+#include <asm/gic_v3_its.h>
 #include <asm/vgic.h>
 
 
@@ -1340,6 +1341,57 @@ void vgic_set_dist_enabled(struct vcpu *v, bool enabled)
         (void)atomic_dec_return(&d->arch.vgic.dist_writes);
 }
 
+/* Publish one assertion with the queue owner's lock held. */
+static void vgic_inject_pending_irq(struct vcpu *v, struct pending_irq *p)
+{
+    ASSERT(spin_is_locked(&v->arch.vgic.lock));
+
+    set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+    if ( !list_empty(&p->inflight) )
+        gic_raise_inflight_irq(v, p);
+    else
+    {
+        p->priority = vgic_get_virq_priority(v, p);
+        vgic_queue_irq(v, p);
+    }
+}
+
+#ifdef CONFIG_HAS_ITS
+void vgic_vcpu_inject_lpi(struct domain *d, unsigned int virq)
+{
+    struct vgic_dist *dist = &d->arch.vgic;
+    struct pending_irq *p;
+    struct vcpu *v;
+    unsigned long flags;
+    bool online;
+
+    /*
+     * MOVI and DISCARD cannot change this binding between the lookup
+     * and taking its queue lock. No radix lock is held during injection.
+     */
+    spin_lock_irqsave(&dist->lpi_route_lock, flags);
+    read_lock(&dist->pend_lpi_tree_lock);
+    p = radix_tree_lookup(&dist->pend_lpi_tree, virq);
+    v = p ? domain_vcpu(d, p->lpi_vcpu_id) : NULL;
+    read_unlock(&dist->pend_lpi_tree_lock);
+    if ( !v )
+    {
+        spin_unlock_irqrestore(&dist->lpi_route_lock, flags);
+        return;
+    }
+
+    spin_lock(&v->arch.vgic.lock);
+    spin_unlock(&dist->lpi_route_lock);
+    online = is_vcpu_online(v);
+    if ( online )
+        vgic_inject_pending_irq(v, p);
+    spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
+
+    if ( online && read_atomic(&dist->enabled) )
+        vcpu_kick(v);
+}
+#endif
+
 static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
                                  unsigned int virq, bool level,
                                  unsigned int source, bool device)
@@ -1420,17 +1472,7 @@ static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
         if ( test_bit(GIC_IRQ_GUEST_VISIBLE, &n->status) )
             v->arch.vgic.lr_sync |= BIT(n->lr, ULL);
     }
-    set_bit(GIC_IRQ_GUEST_QUEUED, &n->status);
-
-    if ( !list_empty(&n->inflight) )
-    {
-        gic_raise_inflight_irq(v, n);
-        goto out;
-    }
-
-    n->priority = vgic_get_virq_priority(v, n);
-    vgic_queue_irq(v, n);
-out:
+    vgic_inject_pending_irq(v, n);
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
 
     /* Event channel upcalls must also wake a guest in SCHEDOP_block. */

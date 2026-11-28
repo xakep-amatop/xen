@@ -295,25 +295,44 @@ static uint64_t its_cmd_mask_field(uint64_t *its_cmd, unsigned int word,
 #define its_cmd_get_validbit(cmd)       its_cmd_mask_field(cmd, 2, 63,  1)
 #define its_cmd_get_ittaddr(cmd)        (its_cmd_mask_field(cmd, 2, 8, 44) << 8)
 
+/* The ITS lock stabilizes this event mapping against MOVI and DISCARD. */
+static struct pending_irq *its_lookup_event(struct virt_its *its, uint32_t devid,
+                                            uint32_t eventid, struct vcpu **owner)
+{
+    struct pending_irq *p;
+    uint32_t vlpi;
+
+    ASSERT(spin_is_locked(&its->its_lock));
+
+    if ( !read_itte(its, devid, eventid, owner, &vlpi) || !is_lpi(vlpi) )
+        return NULL;
+
+    p = gicv3_its_get_event_pending_irq(its->d, its->doorbell_address,
+                                        devid, eventid);
+    if ( !p || p->irq != vlpi )
+        return NULL;
+
+    /* Guest tables identify the mapping; Xen owns the queue location. */
+    *owner = domain_vcpu(its->d, p->lpi_vcpu_id);
+    return *owner ? p : NULL;
+}
+
 static int its_handle_int(struct virt_its *its, uint64_t *cmdptr)
 {
     uint32_t devid = its_cmd_get_deviceid(cmdptr);
     uint32_t eventid = its_cmd_get_id(cmdptr);
+    struct pending_irq *p;
     struct vcpu *vcpu;
     uint32_t vlpi;
-    bool ret;
 
     spin_lock(&its->its_lock);
-    ret = read_itte(its, devid, eventid, &vcpu, &vlpi);
+    p = its_lookup_event(its, devid, eventid, &vcpu);
+    vlpi = p ? p->irq : INVALID_LPI;
     spin_unlock(&its->its_lock);
-    if ( !ret )
-        return -1;
-
     if ( vlpi == INVALID_LPI )
-        return -1;
+        return -ENOENT;
 
     vgic_vcpu_inject_lpi(its->d, vlpi);
-
     return 0;
 }
 
@@ -349,27 +368,15 @@ static int its_handle_clear(struct virt_its *its, uint64_t *cmdptr)
     uint32_t eventid = its_cmd_get_id(cmdptr);
     struct pending_irq *p;
     struct vcpu *vcpu;
-    uint32_t vlpi;
     unsigned long flags;
     int ret = -1;
 
     spin_lock(&its->its_lock);
 
-    /* Translate the DevID/EvID pair into a vCPU/vLPI pair. */
-    if ( !read_itte(its, devid, eventid, &vcpu, &vlpi) || !is_lpi(vlpi) )
+    p = its_lookup_event(its, devid, eventid, &vcpu);
+    if ( !p )
         goto out_unlock;
 
-    p = gicv3_its_get_event_pending_irq(its->d, its->doorbell_address,
-                                        devid, eventid);
-    /* MAPD allocates a slot for each event, MAPTI binds it to an LPI. */
-    if ( !p || p->irq != vlpi )
-        goto out_unlock;
-
-    /*
-     * TODO: This relies on the VCPU being correct in the ITS tables.
-     * This can be fixed by either using a per-IRQ lock or by using
-     * the VCPU ID from the pending_irq instead.
-     */
     spin_lock_irqsave(&vcpu->arch.vgic.lock, flags);
 
     /*
@@ -460,7 +467,6 @@ static int its_handle_inv(struct virt_its *its, uint64_t *cmdptr)
     struct pending_irq *p;
     unsigned long flags;
     struct vcpu *vcpu;
-    uint32_t vlpi;
     int ret = -1;
 
     /*
@@ -474,16 +480,8 @@ static int its_handle_inv(struct virt_its *its, uint64_t *cmdptr)
 
     spin_lock(&its->its_lock);
 
-    /* Translate the event into a vCPU/vLPI pair. */
-    if ( !read_itte(its, devid, eventid, &vcpu, &vlpi) )
-        goto out_unlock_its;
-
-    if ( vlpi == INVALID_LPI )
-        goto out_unlock_its;
-
-    p = gicv3_its_get_event_pending_irq(d, its->doorbell_address,
-                                        devid, eventid);
-    if ( unlikely(!p) )
+    p = its_lookup_event(its, devid, eventid, &vcpu);
+    if ( !p )
         goto out_unlock_its;
 
     spin_lock_irqsave(&vcpu->arch.vgic.lock, flags);
@@ -560,7 +558,7 @@ static int its_handle_invall(struct virt_its *its, uint64_t *cmdptr)
         for ( i = 0; i < nr_lpis; i++ )
         {
             /* We only care about LPIs on our VCPU. */
-            if ( pirqs[i]->lpi_vcpu_id != vcpu->vcpu_id )
+            if ( read_atomic(&pirqs[i]->lpi_vcpu_id) != vcpu->vcpu_id )
                 continue;
 
             vlpi = pirqs[i]->irq;
@@ -614,10 +612,12 @@ static int its_discard_event(struct virt_its *its,
      * even if the tree no longer points at it, so a stale binding cannot
      * keep the device from being retired.
      */
-    write_lock_irqsave(&its->d->arch.vgic.pend_lpi_tree_lock, flags);
+    spin_lock_irqsave(&its->d->arch.vgic.lpi_route_lock, flags);
+    write_lock(&its->d->arch.vgic.pend_lpi_tree_lock);
     if ( radix_tree_lookup(&its->d->arch.vgic.pend_lpi_tree, vlpi) == p )
         radix_tree_delete(&its->d->arch.vgic.pend_lpi_tree, vlpi);
-    write_unlock_irqrestore(&its->d->arch.vgic.pend_lpi_tree_lock, flags);
+    write_unlock(&its->d->arch.vgic.pend_lpi_tree_lock);
+    spin_unlock_irqrestore(&its->d->arch.vgic.lpi_route_lock, flags);
 
     /*
      * MOVI may have changed the target while the LPI was already queued.
@@ -882,12 +882,14 @@ static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
      * This can be fixed by either using a per-IRQ lock or by using
      * the VCPU ID from the pending_irq instead.
      */
-    spin_lock_irqsave(&ovcpu->arch.vgic.lock, flags);
+    spin_lock_irqsave(&its->d->arch.vgic.lpi_route_lock, flags);
+    spin_lock(&ovcpu->arch.vgic.lock);
 
     /* Update our cached vcpu_id in the pending_irq. */
-    p->lpi_vcpu_id = nvcpu->vcpu_id;
+    write_atomic(&p->lpi_vcpu_id, nvcpu->vcpu_id);
 
-    spin_unlock_irqrestore(&ovcpu->arch.vgic.lock, flags);
+    spin_unlock(&ovcpu->arch.vgic.lock);
+    spin_unlock_irqrestore(&its->d->arch.vgic.lpi_route_lock, flags);
 
     /*
      * TODO: Investigate if and how to migrate an already pending LPI. This

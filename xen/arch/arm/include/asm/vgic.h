@@ -88,7 +88,7 @@ struct pending_irq
     uint8_t lr;
     uint8_t priority;
     uint8_t lpi_priority;       /* Caches the priority if this is an LPI. */
-    uint8_t lpi_vcpu_id;        /* The VCPU for an LPI. */
+    uint8_t lpi_vcpu_id;        /* The route and queue owner for an LPI. */
     /* inflight is used to append instances of pending_irq to
      * vgic.inflight_irqs */
     struct list_head inflight;
@@ -196,6 +196,7 @@ struct vgic_dist {
     uint64_t rdist_propbase;
     struct rb_root its_devices;         /* Devices mapped to an ITS */
     spinlock_t its_devices_lock;        /* Protects the its_devices tree */
+    spinlock_t lpi_route_lock;          /* Protects LPI route changes. */
     struct radix_tree_root pend_lpi_tree; /* Stores struct pending_irq's */
     rwlock_t pend_lpi_tree_lock;        /* Protects the pend_lpi_tree */
     struct list_head vits_list;         /* List of virtual ITSes */
