@@ -101,7 +101,7 @@ struct pending_irq
 
 /* Represents state corresponding to a block of 32 interrupts */
 struct vgic_irq_rank {
-    spinlock_t lock; /* Covers access to all other members of this struct */
+    spinlock_t lock; /* Protects the guest register state. */
 
     uint8_t index;
 
@@ -125,6 +125,12 @@ struct vgic_irq_rank {
      * taking the rank lock.
      */
     uint8_t vcpu[32];
+    /*
+     * The configured target can change while an SPI is still inflight.
+     * Take route_lock before the owner's vGIC lock to access that queue.
+     */
+    spinlock_t route_lock;
+    uint8_t owner[32];
 };
 
 struct vgic_dist {
@@ -340,7 +346,8 @@ int vgic_v3_init(struct domain *d, unsigned int *mmio_count);
 extern bool vgic_to_sgi(struct vcpu *v, register_t sgir,
                         enum gic_sgi_mode irqmode, int virq,
                         const struct sgi_target *target);
-extern bool vgic_migrate_irq(struct vcpu *old, struct vcpu *new, unsigned int irq);
+void vgic_migrate_irq(struct vgic_irq_rank *rank, struct vcpu *new,
+                      unsigned int irq);
 extern void vgic_check_inflight_irqs_pending(struct vcpu *v,
                                              unsigned int rank, uint32_t r);
 

@@ -108,9 +108,10 @@ static void vgic_store_itargetsr(struct domain *d, struct vgic_irq_rank *rank,
 
     virq = rank->index * NR_INTERRUPT_PER_RANK + offset;
 
-    for ( i = 0; i < NR_TARGETS_PER_ITARGETSR; i++, offset++, virq++ )
+    for ( i = 0; i < NR_TARGETS_PER_ITARGETSR; i++, virq++ )
     {
-        unsigned int new_target, old_target;
+        unsigned int new_target;
+        struct vcpu *target;
         uint8_t new_mask;
 
         /*
@@ -148,16 +149,9 @@ static void vgic_store_itargetsr(struct domain *d, struct vgic_irq_rank *rank,
         /* The vCPU ID always starts from 0 */
         new_target--;
 
-        old_target = read_atomic(&rank->vcpu[offset]);
-
-        /* Only migrate the vIRQ if the target vCPU has changed */
-        if ( new_target != old_target )
-        {
-            if ( vgic_migrate_irq(d->vcpu[old_target],
-                             d->vcpu[new_target],
-                             virq) )
-                write_atomic(&rank->vcpu[offset], new_target);
-        }
+        target = domain_vcpu(d, new_target);
+        if ( target )
+            vgic_migrate_irq(rank, target, virq);
     }
 }
 

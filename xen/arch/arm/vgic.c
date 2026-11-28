@@ -177,11 +177,15 @@ static void vgic_rank_init(struct vgic_irq_rank *rank, uint8_t index,
     BUILD_BUG_ON((1 << (sizeof(rank->vcpu[0]) * 8)) < MAX_VIRT_CPUS);
 
     spin_lock_init(&rank->lock);
+    spin_lock_init(&rank->route_lock);
 
     rank->index = index;
 
     for ( i = 0; i < NR_INTERRUPT_PER_RANK; i++ )
+    {
         write_atomic(&rank->vcpu[i], vcpu);
+        rank->owner[i] = vcpu;
+    }
 }
 
 int domain_vgic_register(struct domain *d, unsigned int *mmio_count)
@@ -447,6 +451,93 @@ struct vcpu *vgic_get_target_vcpu(struct vcpu *v, unsigned int virq)
     return v->domain->vcpu[target];
 }
 
+/* Insert in priority order while the owner lock protects both lists. */
+static void vgic_queue_irq(struct vcpu *v, struct pending_irq *p)
+{
+    struct pending_irq *iter;
+
+    ASSERT(spin_is_locked(&v->arch.vgic.lock));
+    ASSERT(list_empty(&p->inflight));
+
+    if ( test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) )
+        gic_raise_guest_irq(v, p->irq, p->priority);
+
+    list_for_each_entry ( iter, &v->arch.vgic.inflight_irqs, inflight )
+    {
+        if ( iter->priority > p->priority )
+        {
+            list_add_tail(&p->inflight, &iter->inflight);
+            return;
+        }
+    }
+    list_add_tail(&p->inflight, &v->arch.vgic.inflight_irqs);
+}
+
+/* The route lock spans the handoff between the two queue locks. */
+static struct vcpu *vgic_move_spi_owner(struct vgic_irq_rank *rank,
+                                       struct pending_irq *p,
+                                       struct vcpu *old, struct vcpu *new)
+{
+    bool inflight = !list_empty(&p->inflight);
+
+    ASSERT(spin_is_locked(&rank->route_lock));
+    ASSERT(spin_is_locked(&old->arch.vgic.lock));
+    ASSERT(old != new);
+
+    if ( inflight )
+    {
+        ASSERT(!test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status));
+        gic_remove_from_lr_pending(old, p);
+        list_del_init(&p->inflight);
+    }
+
+    spin_unlock(&old->arch.vgic.lock);
+    spin_lock(&new->arch.vgic.lock);
+    rank->owner[p->irq & INTERRUPT_RANK_MASK] = new->vcpu_id;
+    if ( inflight )
+        vgic_queue_irq(new, p);
+
+    return new;
+}
+
+/* Returns with interrupts disabled and the queue owner's vGIC lock held. */
+static struct vcpu *vgic_lock_irq_owner(struct vcpu *v, unsigned int irq,
+                                        unsigned long *flags)
+{
+    struct domain *d = v->domain;
+    struct vgic_irq_rank *rank;
+    struct vcpu *owner, *target;
+    struct pending_irq *p;
+    unsigned int index = irq & INTERRUPT_RANK_MASK;
+
+    if ( !vgic_is_spi(d, irq) )
+    {
+        spin_lock_irqsave(&v->arch.vgic.lock, *flags);
+        return v;
+    }
+
+    rank = vgic_rank_irq(v, irq);
+    spin_lock_irqsave(&rank->route_lock, *flags);
+    owner = d->vcpu[rank->owner[index]];
+    target = d->vcpu[read_atomic(&rank->vcpu[index])];
+    spin_lock(&owner->arch.vgic.lock);
+    p = spi_to_pending(d, irq);
+    if ( owner != target &&
+         (list_empty(&p->inflight) ||
+          (!test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) &&
+           !test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
+           is_vcpu_online(target))) )
+    {
+        /* A previously resident IRQ can be in software after disable. */
+        if ( p->desc && test_and_clear_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
+            irq_set_affinity(p->desc, cpumask_of(target->processor));
+        owner = vgic_move_spi_owner(rank, p, owner, target);
+    }
+    spin_unlock(&rank->route_lock);
+
+    return owner;
+}
+
 static int vgic_get_virq_priority(struct vcpu *v, unsigned int virq)
 {
     struct vgic_irq_rank *rank;
@@ -459,65 +550,69 @@ static int vgic_get_virq_priority(struct vcpu *v, unsigned int virq)
     return ACCESS_ONCE(rank->priority[virq & INTERRUPT_RANK_MASK]);
 }
 
-bool vgic_migrate_irq(struct vcpu *old, struct vcpu *new, unsigned int irq)
+void vgic_migrate_irq(struct vgic_irq_rank *rank, struct vcpu *new,
+                      unsigned int irq)
 {
+    struct domain *d = new->domain;
+    unsigned int index = irq & INTERRUPT_RANK_MASK;
+    struct pending_irq *p = spi_to_pending(d, irq);
+    struct vcpu *owner;
     unsigned long flags;
-    struct pending_irq *p;
+    bool inflight, movable, kick = false;
 
-    /* This will never be called for an LPI, as we don't migrate them. */
-    ASSERT(!is_lpi(irq));
+    ASSERT(spin_is_locked(&rank->lock));
+    if ( read_atomic(&rank->vcpu[index]) == new->vcpu_id )
+        return;
 
-    spin_lock_irqsave(&old->arch.vgic.lock, flags);
+    spin_lock_irqsave(&rank->route_lock, flags);
+    owner = d->vcpu[rank->owner[index]];
+    spin_lock(&owner->arch.vgic.lock);
 
-    p = irq_to_pending(old, irq);
-
-    /* nothing to do for virtual interrupts */
-    if ( p->desc == NULL )
-    {
-        spin_unlock_irqrestore(&old->arch.vgic.lock, flags);
-        return true;
-    }
-
-    /* migration already in progress, no need to do anything */
-    if ( test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
+    inflight = !list_empty(&p->inflight);
+    movable = !inflight || (!test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) &&
+                            is_vcpu_online(new));
+    if ( test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) && !movable )
     {
         gprintk(XENLOG_WARNING, "irq %u migration failed: requested while in progress\n", irq);
-        spin_unlock_irqrestore(&old->arch.vgic.lock, flags);
-        return false;
+        goto out;
     }
 
-    perfc_incr(vgic_irq_migrates);
-
-    if ( list_empty(&p->inflight) )
+    /*
+     * Publish the new route before a concurrent EOI can complete migration.
+     * An inflight virtual IRQ may finish on the previous target.
+     */
+    write_atomic(&rank->vcpu[index], new->vcpu_id);
+    if ( p->desc )
     {
-        irq_set_affinity(p->desc, cpumask_of(new->processor));
-        spin_unlock_irqrestore(&old->arch.vgic.lock, flags);
-        return true;
+        perfc_incr(vgic_irq_migrates);
+        if ( movable )
+        {
+            clear_bit(GIC_IRQ_GUEST_MIGRATING, &p->status);
+            irq_set_affinity(p->desc, cpumask_of(new->processor));
+        }
+        else
+            set_bit(GIC_IRQ_GUEST_MIGRATING, &p->status);
     }
-    /* If the IRQ is still lr_pending, re-inject it to the new vcpu */
-    if ( !list_empty(&p->lr_queue) )
-    {
-        vgic_remove_irq_from_queues(old, p);
-        irq_set_affinity(p->desc, cpumask_of(new->processor));
-        spin_unlock_irqrestore(&old->arch.vgic.lock, flags);
-        vgic_inject_irq(new->domain, new, irq, true);
-        return true;
-    }
-    /* if the IRQ is in a GICH_LR register, set GIC_IRQ_GUEST_MIGRATING
-     * and wait for the EOI */
-    if ( !list_empty(&p->inflight) )
-        set_bit(GIC_IRQ_GUEST_MIGRATING, &p->status);
 
-    spin_unlock_irqrestore(&old->arch.vgic.lock, flags);
-    return true;
+    if ( owner != new && movable &&
+         (!inflight || p->desc || !test_bit(GIC_IRQ_GUEST_ENABLED, &p->status)) )
+    {
+        kick = inflight && test_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
+        owner = vgic_move_spi_owner(rank, p, owner, new);
+    }
+
+ out:
+    spin_unlock(&owner->arch.vgic.lock);
+    spin_unlock_irqrestore(&rank->route_lock, flags);
+    if ( kick )
+        vcpu_kick(new);
 }
 
 void arch_move_irqs(struct vcpu *v)
 {
-    const cpumask_t *cpu_mask = cpumask_of(v->processor);
     struct domain *d = v->domain;
     struct pending_irq *p;
-    struct vcpu *v_target;
+    struct vcpu *owner;
     int i;
 
     /*
@@ -534,12 +629,18 @@ void arch_move_irqs(struct vcpu *v)
     for ( i = NR_LOCAL_IRQS; i < vgic_num_alloc_irqs(d); i++ )
     {
         unsigned int virq = idx_to_virq(d, i);
+        unsigned long flags;
 
-        v_target = vgic_get_target_vcpu(v, virq);
-        p = irq_to_pending(v_target, virq);
+        p = spi_to_pending(d, virq);
+        if ( !p->desc || vgic_get_target_vcpu(v, virq) != v )
+            continue;
 
-        if ( v_target == v && !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
-            irq_set_affinity(p->desc, cpu_mask);
+        /* Serialize with retargeting and its completion at EOI. */
+        owner = vgic_lock_irq_owner(v, virq, &flags);
+        if ( vgic_get_target_vcpu(v, virq) == v &&
+             !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
+            irq_set_affinity(p->desc, cpumask_of(v->processor));
+        spin_unlock_irqrestore(&owner->arch.vgic.lock, flags);
     }
 }
 
@@ -558,9 +659,7 @@ void vgic_disable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
 
     while ( (i = find_next_bit(&mask, 32, i)) < 32 ) {
         irq = i + (32 * n);
-        v_target = vgic_get_target_vcpu(v, irq);
-
-        spin_lock_irqsave(&v_target->arch.vgic.lock, flags);
+        v_target = vgic_lock_irq_owner(v, irq, &flags);
         p = irq_to_pending(v_target, irq);
         clear_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
         gic_remove_from_lr_pending(v_target, p);
@@ -610,8 +709,7 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
 
     while ( (i = find_next_bit(&mask, 32, i)) < 32 ) {
         irq = i + (32 * n);
-        v_target = vgic_get_target_vcpu(v, irq);
-        spin_lock_irqsave(&v_target->arch.vgic.lock, flags);
+        v_target = vgic_lock_irq_owner(v, irq, &flags);
         p = irq_to_pending(v_target, irq);
         set_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
         if ( !list_empty(&p->inflight) && !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
@@ -619,7 +717,9 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
         spin_unlock_irqrestore(&v_target->arch.vgic.lock, flags);
         if ( p->desc != NULL )
         {
-            irq_set_affinity(p->desc, cpumask_of(v_target->processor));
+            if ( !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
+                irq_set_affinity(p->desc,
+                                 cpumask_of(vgic_get_target_vcpu(v, irq)->processor));
             spin_lock_irqsave(&p->desc->lock, flags);
             /*
              * The irq cannot be a PPI, we only support delivery of SPIs
@@ -788,8 +888,7 @@ void vgic_remove_irq_from_queues(struct vcpu *v, struct pending_irq *p)
 void vgic_inject_irq(struct domain *d, struct vcpu *v, unsigned int virq,
                      bool level)
 {
-    uint8_t priority;
-    struct pending_irq *iter, *n;
+    struct pending_irq *n;
     unsigned long flags;
 
     /*
@@ -804,10 +903,10 @@ void vgic_inject_irq(struct domain *d, struct vcpu *v, unsigned int virq,
         /* The IRQ needs to be an SPI if no vCPU is specified. */
         ASSERT(vgic_is_spi(d, virq));
 
-        v = vgic_get_target_vcpu(d->vcpu[0], virq);
-    };
+        v = d->vcpu[0];
+    }
 
-    spin_lock_irqsave(&v->arch.vgic.lock, flags);
+    v = vgic_lock_irq_owner(v, virq, &flags);
 
     n = irq_to_pending(v, virq);
     /* If an LPI has been removed, there is nothing to inject here. */
@@ -832,22 +931,8 @@ void vgic_inject_irq(struct domain *d, struct vcpu *v, unsigned int virq,
         goto out;
     }
 
-    priority = vgic_get_virq_priority(v, virq);
-    n->priority = priority;
-
-    /* the irq is enabled */
-    if ( test_bit(GIC_IRQ_GUEST_ENABLED, &n->status) )
-        gic_raise_guest_irq(v, virq, priority);
-
-    list_for_each_entry ( iter, &v->arch.vgic.inflight_irqs, inflight )
-    {
-        if ( iter->priority > priority )
-        {
-            list_add_tail(&n->inflight, &iter->inflight);
-            goto out;
-        }
-    }
-    list_add_tail(&n->inflight, &v->arch.vgic.inflight_irqs);
+    n->priority = vgic_get_virq_priority(v, virq);
+    vgic_queue_irq(v, n);
 out:
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
 
@@ -952,9 +1037,7 @@ void vgic_check_inflight_irqs_pending(struct vcpu *v, unsigned int rank, uint32_
         unsigned long flags;
         unsigned int irq = i + 32 * rank;
 
-        v_target = vgic_get_target_vcpu(v, irq);
-
-        spin_lock_irqsave(&v_target->arch.vgic.lock, flags);
+        v_target = vgic_lock_irq_owner(v, irq, &flags);
 
         p = irq_to_pending(v_target, irq);
 

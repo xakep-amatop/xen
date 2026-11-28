@@ -111,8 +111,7 @@ static uint64_t vgic_fetch_irouter(struct vgic_irq_rank *rank,
 static void vgic_store_irouter(struct domain *d, struct vgic_irq_rank *rank,
                                unsigned int virq, uint64_t irouter)
 {
-    struct vcpu *new_vcpu, *old_vcpu;
-    unsigned int offset;
+    struct vcpu *new_vcpu;
 
     /*
      * The IROUTER0-31, used for SGIs/PPIs, are reserved and should
@@ -120,11 +119,7 @@ static void vgic_store_irouter(struct domain *d, struct vgic_irq_rank *rank,
      */
     ASSERT(virq >= 32);
 
-    /* Get the index in the rank */
-    offset = virq & INTERRUPT_RANK_MASK;
-
     new_vcpu = vgic_v3_irouter_to_vcpu(d, irouter);
-    old_vcpu = d->vcpu[read_atomic(&rank->vcpu[offset])];
 
     /*
      * From the spec (see 8.9.13 in IHI 0069A), any write with an
@@ -138,12 +133,7 @@ static void vgic_store_irouter(struct domain *d, struct vgic_irq_rank *rank,
     if ( !new_vcpu )
         return;
 
-    /* Only migrate the IRQ if the target vCPU has changed */
-    if ( new_vcpu != old_vcpu )
-    {
-        if ( vgic_migrate_irq(old_vcpu, new_vcpu, virq) )
-            write_atomic(&rank->vcpu[offset], new_vcpu->vcpu_id);
-    }
+    vgic_migrate_irq(rank, new_vcpu, virq);
 }
 
 static int __vgic_v3_rdistr_rd_mmio_read(struct vcpu *v, mmio_info_t *info,
