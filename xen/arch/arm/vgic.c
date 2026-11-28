@@ -644,18 +644,22 @@ void arch_move_irqs(struct vcpu *v)
     }
 }
 
-/* Called under the owner lock for a resident SPI whose enable changed. */
-static void vgic_spi_update_needed(struct vcpu *v, bool disable)
+/* Called under the owner lock when disabling a resident interrupt. */
+static void vgic_disable_lr(struct vcpu *v, bool private)
 {
     ASSERT(spin_is_locked(&v->arch.vgic.lock));
-    v->arch.vgic.spi_recheck = true;
+    v->arch.vgic.lr_recheck = true;
 
     /*
      * A saved LR can only reach the guest through the pre-entry recheck.
      * A live owner must have left the guest before we can report completion.
      */
-    if ( disable && v->arch.vgic.lrs_live && !v->arch.vgic.spi_rwp &&
-         v->domain->arch.vgic.version == GIC_V3 )
+    if ( !v->arch.vgic.lrs_live || v->domain->arch.vgic.version != GIC_V3 )
+        return;
+
+    if ( private )
+        v->arch.vgic.rdist_rwp = true;
+    else if ( !v->arch.vgic.spi_rwp )
     {
         atomic_inc(&v->domain->arch.vgic.spi_writes);
         v->arch.vgic.spi_rwp = true;
@@ -671,6 +675,7 @@ void vgic_disable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
     unsigned long flags;
     unsigned int i = 0;
     struct vcpu *v_target;
+    const bool banked = !n && v->domain->arch.vgic.version == GIC_V2;
 
     /* LPIs will never be disabled via this function. */
     ASSERT(!is_lpi(32 * n + 31));
@@ -683,12 +688,12 @@ void vgic_disable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
         p = irq_to_pending(v_target, irq);
         clear_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
         gic_remove_from_lr_pending(v_target, p);
-        if ( !n )
+        if ( banked )
             gic_sync_banked_irq(v_target, p);
         else if ( !list_empty(&p->inflight) &&
              test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
         {
-            vgic_spi_update_needed(v_target, true);
+            vgic_disable_lr(v_target, !n);
             kick = v_target != current && v_target->arch.vgic.lrs_live;
         }
         desc = p->desc;
@@ -734,6 +739,7 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
     unsigned int i = 0;
     struct vcpu *v_target;
     struct domain *d = v->domain;
+    const bool banked = !n && d->arch.vgic.version == GIC_V2;
 
     /* LPIs will never be enabled via this function. */
     ASSERT(!is_lpi(32 * n + 31));
@@ -749,13 +755,13 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
         {
             if ( !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
                 gic_raise_guest_irq(v_target, irq, p->priority);
-            else if ( n )
-                vgic_spi_update_needed(v_target, false);
-            else
+            else if ( banked )
                 gic_sync_banked_irq(v_target, p);
+            else
+                v_target->arch.vgic.lr_recheck = true;
 
             /* A blocked owner's saved LR can itself hold the pending bit. */
-            kick = n && v_target != current;
+            kick = !banked && v_target != current;
         }
         if ( p->desc && !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
             irq_set_affinity(p->desc,
@@ -936,16 +942,16 @@ void vgic_clear_pending_irqs(struct vcpu *v)
 
     list_for_each_entry_safe ( p, t, &v->arch.vgic.inflight_irqs, inflight )
     {
-        if ( vgic_is_spi(v->domain, p->irq) )
+        if ( !is_lpi(p->irq) )
         {
             /*
              * Both GIC backends restore the saved LR contents. Keep the
-             * owner until it can examine that SPI before guest entry.
+             * owner until it can examine the interrupt before guest entry.
              */
             if ( test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
             {
                 lr_mask |= BIT(p->lr, ULL);
-                v->arch.vgic.spi_recheck = true;
+                v->arch.vgic.lr_recheck = true;
                 continue;
             }
 

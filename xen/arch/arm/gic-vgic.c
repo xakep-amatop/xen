@@ -23,12 +23,6 @@
 
 static void gic_update_one_lr(struct vcpu *v, int i);
 
-static bool is_banked_ppi(const struct vcpu *v, const struct pending_irq *p)
-{
-    return p->irq >= NR_GIC_SGI && p->irq < NR_LOCAL_IRQS && !p->desc &&
-           v->domain->arch.vgic.version == GIC_V2;
-}
-
 void gic_sync_banked_irq(struct vcpu *v, struct pending_irq *p)
 {
     if ( p->irq < NR_LOCAL_IRQS && v->domain->arch.vgic.version == GIC_V2 &&
@@ -279,7 +273,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
     }
 
     if ( lr_val.pending && !test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
-         (vgic_is_spi(v->domain, irq) || is_banked_ppi(v, p)) )
+         !is_lpi(irq) )
     {
         /* Park pending in software. An active instance still needs its LR. */
         set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
@@ -337,8 +331,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         p->lr = GIC_INVALID_LR;
 
         /* A new instance can arrive after guest EOI but before this fold. */
-        if ( queued && !enabled &&
-             (vgic_is_spi(v->domain, irq) || is_banked_ppi(v, p)) )
+        if ( queued && !enabled && !is_lpi(irq) )
             return;
 
         if ( queued && enabled && !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
@@ -382,8 +375,9 @@ void vgic_sync_from_lrs(struct vcpu *v)
     for_each_set_bit ( i, this_cpu(lr_mask) )
         gic_update_one_lr(v, i);
 
-    v->arch.vgic.spi_recheck = false;
+    v->arch.vgic.lr_recheck = false;
     v->arch.vgic.lrs_live = false;
+    v->arch.vgic.rdist_rwp = false;
     if ( v->arch.vgic.spi_rwp )
     {
         v->arch.vgic.spi_rwp = false;
@@ -406,11 +400,11 @@ static void gic_restore_pending_irqs(struct vcpu *v)
     spin_lock(&v->arch.vgic.lock);
 
     /* A mask write may have arrived while this vCPU was out of the guest. */
-    if ( v->arch.vgic.spi_recheck )
+    if ( v->arch.vgic.lr_recheck )
     {
         for_each_set_bit ( i, this_cpu(lr_mask) )
             gic_update_one_lr(v, i);
-        v->arch.vgic.spi_recheck = false;
+        v->arch.vgic.lr_recheck = false;
     }
 
     /* A sender may have arrived while this vCPU's LRs were saved. */

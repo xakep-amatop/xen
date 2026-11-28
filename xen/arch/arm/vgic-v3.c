@@ -146,16 +146,23 @@ static int __vgic_v3_rdistr_rd_mmio_read(struct vcpu *v, mmio_info_t *info,
     {
     case VREG32(GICR_CTLR):
     {
+        struct vgic_irq_rank *rank = v->arch.vgic.private_irqs;
         unsigned long flags;
+        uint32_t ctlr = 0;
 
-        if ( !v->domain->arch.vgic.has_its )
-            goto read_as_zero_32;
         if ( dabt.size != DABT_WORD ) goto bad_width;
 
-        spin_lock_irqsave(&v->arch.vgic.lock, flags);
-        *r = vreg_reg32_extract(!!(v->arch.vgic.flags & VGIC_V3_LPIS_ENABLED),
-                                info);
-        spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
+        /* Serialize with publication of the whole GICR_ICENABLER0 word. */
+        vgic_lock_rank(v, rank, flags);
+        spin_lock(&v->arch.vgic.lock);
+        if ( v->domain->arch.vgic.has_its &&
+             (v->arch.vgic.flags & VGIC_V3_LPIS_ENABLED) )
+            ctlr |= GICR_CTLR_ENABLE_LPIS;
+        if ( v->arch.vgic.rdist_rwp )
+            ctlr |= GICR_CTLR_RWP;
+        spin_unlock(&v->arch.vgic.lock);
+        vgic_unlock_rank(v, rank, flags);
+        *r = vreg_reg32_extract(ctlr, info);
         return 1;
     }
 
