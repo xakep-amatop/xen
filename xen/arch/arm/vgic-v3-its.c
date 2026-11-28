@@ -356,13 +356,13 @@ static int its_handle_clear(struct virt_its *its, uint64_t *cmdptr)
     spin_lock(&its->its_lock);
 
     /* Translate the DevID/EvID pair into a vCPU/vLPI pair. */
-    if ( !read_itte(its, devid, eventid, &vcpu, &vlpi) )
+    if ( !read_itte(its, devid, eventid, &vcpu, &vlpi) || !is_lpi(vlpi) )
         goto out_unlock;
 
     p = gicv3_its_get_event_pending_irq(its->d, its->doorbell_address,
                                         devid, eventid);
-    /* Protect against an invalid LPI number. */
-    if ( unlikely(!p) )
+    /* MAPD allocates a slot for each event, MAPTI binds it to an LPI. */
+    if ( !p || p->irq != vlpi )
         goto out_unlock;
 
     /*
