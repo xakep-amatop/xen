@@ -644,6 +644,13 @@ void arch_move_irqs(struct vcpu *v)
     }
 }
 
+/* Called under the owner lock for a resident SPI whose enable changed. */
+static void vgic_spi_update_needed(struct vcpu *v)
+{
+    ASSERT(spin_is_locked(&v->arch.vgic.lock));
+    v->arch.vgic.spi_recheck = true;
+}
+
 void vgic_disable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
 {
     const unsigned long mask = r;
@@ -658,13 +665,24 @@ void vgic_disable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
     ASSERT(!is_lpi(32 * n + 31));
 
     while ( (i = find_next_bit(&mask, 32, i)) < 32 ) {
+        bool kick = false;
+
         irq = i + (32 * n);
         v_target = vgic_lock_irq_owner(v, irq, &flags);
         p = irq_to_pending(v_target, irq);
         clear_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
         gic_remove_from_lr_pending(v_target, p);
+        if ( n && !list_empty(&p->inflight) &&
+             test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
+        {
+            vgic_spi_update_needed(v_target);
+            kick = v_target != current && v_target->is_running;
+        }
         desc = p->desc;
         spin_unlock_irqrestore(&v_target->arch.vgic.lock, flags);
+
+        if ( kick )
+            vcpu_kick(v_target);
 
         if ( desc != NULL )
         {
@@ -708,18 +726,30 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
     ASSERT(!is_lpi(32 * n + 31));
 
     while ( (i = find_next_bit(&mask, 32, i)) < 32 ) {
+        bool kick = false;
+
         irq = i + (32 * n);
         v_target = vgic_lock_irq_owner(v, irq, &flags);
         p = irq_to_pending(v_target, irq);
         set_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
-        if ( !list_empty(&p->inflight) && !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
-            gic_raise_guest_irq(v_target, irq, p->priority);
+        if ( !list_empty(&p->inflight) )
+        {
+            if ( !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
+                gic_raise_guest_irq(v_target, irq, p->priority);
+            else if ( n )
+                vgic_spi_update_needed(v_target);
+
+            /* A blocked owner's saved LR can itself hold the pending bit. */
+            kick = n && v_target != current;
+        }
+        if ( p->desc && !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
+            irq_set_affinity(p->desc,
+                             cpumask_of(vgic_get_target_vcpu(v, irq)->processor));
         spin_unlock_irqrestore(&v_target->arch.vgic.lock, flags);
+        if ( kick )
+            vcpu_kick(v_target);
         if ( p->desc != NULL )
         {
-            if ( !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
-                irq_set_affinity(p->desc,
-                                 cpumask_of(vgic_get_target_vcpu(v, irq)->processor));
             spin_lock_irqsave(&p->desc->lock, flags);
             /*
              * The irq cannot be a PPI, we only support delivery of SPIs
@@ -915,6 +945,10 @@ void vgic_inject_irq(struct domain *d, struct vcpu *v, unsigned int virq,
         spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
         return;
     }
+
+    /* Publish a fresh physical acknowledgement under the LR fold's lock. */
+    if ( n->desc )
+        set_bit(_IRQ_INPROGRESS, &n->desc->status);
 
     /* vcpu offline */
     if ( !is_vcpu_online(v) )

@@ -226,6 +226,8 @@ struct vgic_cpu {
      * lr_pending is a subset of vgic.inflight_irqs. */
     struct list_head lr_pending;
     spinlock_t lock;
+    /* Recheck resident SPIs on this vCPU before returning to the guest. */
+    bool spi_recheck;
 
     /* GICv3: redistributor base and flags for this vCPU */
     paddr_t rdist_base;

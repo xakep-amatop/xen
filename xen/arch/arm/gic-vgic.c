@@ -179,6 +179,26 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         return;
     }
 
+    if ( lr_val.pending && !test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
+         vgic_is_spi(v->domain, irq) )
+    {
+        /* Park pending in software. An active instance still needs its LR. */
+        set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+        if ( !lr_val.active )
+        {
+            gic_hw_ops->clear_lr(i);
+            clear_bit(i, &this_cpu(lr_mask));
+            clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
+            clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
+            p->lr = GIC_INVALID_LR;
+            /* A mapped SPI remains physically active until guest EOI. */
+            return;
+        }
+
+        lr_val.pending = false;
+        gic_hw_ops->write_lr(i, &lr_val);
+    }
+
     if ( lr_val.active )
     {
         set_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
@@ -206,21 +226,28 @@ static void gic_update_one_lr(struct vcpu *v, int i)
     }
     else
     {
+        bool queued = test_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+        bool enabled = test_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
+
 #ifdef CONFIG_DEBUG
         gic_hw_ops->clear_lr(i);
 #endif
         clear_bit(i, &this_cpu(lr_mask));
 
-        if ( p->desc != NULL )
-            clear_bit(_IRQ_INPROGRESS, &p->desc->status);
         clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
         clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
         p->lr = GIC_INVALID_LR;
-        if ( test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
-             test_bit(GIC_IRQ_GUEST_QUEUED, &p->status) &&
-             !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
+
+        /* A new instance can arrive after guest EOI but before this fold. */
+        if ( queued && !enabled && vgic_is_spi(v->domain, irq) )
+            return;
+
+        if ( queued && enabled && !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
             gic_raise_guest_irq(v, irq, p->priority);
-        else {
+        else
+        {
+            if ( p->desc != NULL )
+                clear_bit(_IRQ_INPROGRESS, &p->desc->status);
             list_del_init(&p->inflight);
             /*
              * Remove from inflight, then change physical affinity. It
@@ -256,6 +283,7 @@ void vgic_sync_from_lrs(struct vcpu *v)
     for_each_set_bit ( i, this_cpu(lr_mask) )
         gic_update_one_lr(v, i);
 
+    v->arch.vgic.spi_recheck = false;
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
 }
 
@@ -270,6 +298,14 @@ static void gic_restore_pending_irqs(struct vcpu *v)
     ASSERT(!local_irq_is_enabled());
 
     spin_lock(&v->arch.vgic.lock);
+
+    /* A mask write may have arrived while this vCPU was out of the guest. */
+    if ( v->arch.vgic.spi_recheck )
+    {
+        for_each_set_bit ( i, this_cpu(lr_mask) )
+            gic_update_one_lr(v, i);
+        v->arch.vgic.spi_recheck = false;
+    }
 
     if ( list_empty(&v->arch.vgic.lr_pending) )
         goto out;
