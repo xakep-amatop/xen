@@ -721,19 +721,11 @@ static struct pending_irq *noreturn vgic_v2_lpi_to_pending(struct domain *d,
     BUG();
 }
 
-static int noreturn vgic_v2_lpi_get_priority(struct domain *d,
-                                             unsigned int vlpi)
-{
-    /* Dummy function, no LPIs on a VGICv2. */
-    BUG();
-}
-
 static const struct vgic_ops vgic_v2_ops = {
     .vcpu_init   = vgic_v2_vcpu_init,
     .domain_init = vgic_v2_domain_init,
     .domain_free = vgic_v2_domain_free,
     .lpi_to_pending = vgic_v2_lpi_to_pending,
-    .lpi_get_priority = vgic_v2_lpi_get_priority,
 };
 
 int vgic_v2_init(struct domain *d, unsigned int *mmio_count)

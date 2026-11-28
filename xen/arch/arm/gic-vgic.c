@@ -104,14 +104,8 @@ void gic_remove_from_lr_pending(struct vcpu *v, struct pending_irq *p)
     list_del_init(&p->lr_queue);
 }
 
-void gic_raise_inflight_irq(struct vcpu *v, unsigned int virtual_irq)
+void gic_raise_inflight_irq(struct vcpu *v, struct pending_irq *n)
 {
-    struct pending_irq *n = irq_to_pending(v, virtual_irq);
-
-    /* If an LPI has been removed meanwhile, there is nothing left to raise. */
-    if ( unlikely(!n) )
-        return;
-
     ASSERT(spin_is_locked(&v->arch.vgic.lock));
 
     /* Don't try to update the LR if the interrupt is disabled */
@@ -126,7 +120,7 @@ void gic_raise_inflight_irq(struct vcpu *v, unsigned int virtual_irq)
 #ifdef GIC_DEBUG
     else
         gdprintk(XENLOG_DEBUG, "trying to inject irq=%u into %pv, when it is still lr_pending\n",
-                 virtual_irq, v);
+                 n->irq, v);
 #endif
 }
 
@@ -162,18 +156,12 @@ static unsigned int gic_find_unused_lr(struct vcpu *v,
     return lr;
 }
 
-void gic_raise_guest_irq(struct vcpu *v, unsigned int virtual_irq,
-        unsigned int priority)
+void gic_raise_guest_irq(struct vcpu *v, struct pending_irq *p)
 {
     int i;
     unsigned int nr_lrs = gic_get_nr_lrs();
-    struct pending_irq *p = irq_to_pending(v, virtual_irq);
 
     ASSERT(spin_is_locked(&v->arch.vgic.lock));
-
-    if ( unlikely(!p) )
-        /* An unmapped LPI does not need to be raised. */
-        return;
 
     if ( v == current && read_atomic(&v->domain->arch.vgic.enabled) &&
          list_empty(&v->arch.vgic.lr_pending) )
@@ -355,7 +343,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
 
         if ( queued && irq_enabled &&
              !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
-            gic_raise_guest_irq(v, irq, p->priority);
+            gic_raise_guest_irq(v, p);
         else if ( !is_v2_sgi(v, irq) || !v->arch.vgic.sgi_sources[irq] )
         {
             if ( p->desc != NULL )

@@ -1906,22 +1906,13 @@ static struct pending_irq *vgic_v3_lpi_to_pending(struct domain *d,
                                                   unsigned int lpi)
 {
     struct pending_irq *pirq;
+    unsigned long flags;
 
-    read_lock(&d->arch.vgic.pend_lpi_tree_lock);
+    read_lock_irqsave(&d->arch.vgic.pend_lpi_tree_lock, flags);
     pirq = radix_tree_lookup(&d->arch.vgic.pend_lpi_tree, lpi);
-    read_unlock(&d->arch.vgic.pend_lpi_tree_lock);
+    read_unlock_irqrestore(&d->arch.vgic.pend_lpi_tree_lock, flags);
 
     return pirq;
-}
-
-/* Retrieve the priority of an LPI from its struct pending_irq. */
-static int vgic_v3_lpi_get_priority(struct domain *d, uint32_t vlpi)
-{
-    struct pending_irq *p = vgic_v3_lpi_to_pending(d, vlpi);
-
-    ASSERT(p);
-
-    return p->lpi_priority;
 }
 
 static const struct vgic_ops v3_ops = {
@@ -1930,7 +1921,6 @@ static const struct vgic_ops v3_ops = {
     .domain_free = vgic_v3_domain_free,
     .emulate_reg  = vgic_v3_emulate_reg,
     .lpi_to_pending = vgic_v3_lpi_to_pending,
-    .lpi_get_priority = vgic_v3_lpi_get_priority,
 };
 
 int vgic_v3_init(struct domain *d, unsigned int *mmio_count)

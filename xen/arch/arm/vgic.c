@@ -701,7 +701,7 @@ static void vgic_queue_irq(struct vcpu *v, struct pending_irq *p)
     ASSERT(list_empty(&p->inflight));
 
     if ( test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) )
-        gic_raise_guest_irq(v, p->irq, p->priority);
+        gic_raise_guest_irq(v, p);
 
     list_for_each_entry ( iter, &v->arch.vgic.inflight_irqs, inflight )
     {
@@ -783,13 +783,14 @@ static struct vcpu *vgic_lock_irq_owner(struct vcpu *v, unsigned int irq,
     return owner;
 }
 
-static int vgic_get_virq_priority(struct vcpu *v, unsigned int virq)
+static int vgic_get_virq_priority(struct vcpu *v, const struct pending_irq *p)
 {
+    unsigned int virq = p->irq;
     struct vgic_irq_rank *rank;
 
     /* LPIs don't have a rank, also store their priority separately. */
     if ( is_lpi(virq) )
-        return v->domain->arch.vgic.handler->lpi_get_priority(v->domain, virq);
+        return read_atomic(&p->lpi_priority);
 
     rank = vgic_rank_irq(v, virq);
     return ACCESS_ONCE(rank->priority[virq & INTERRUPT_RANK_MASK]);
@@ -999,7 +1000,7 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
         if ( !list_empty(&p->inflight) )
         {
             if ( !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
-                gic_raise_guest_irq(v_target, irq, p->priority);
+                gic_raise_guest_irq(v_target, p);
             else if ( banked )
                 gic_sync_banked_irq(v_target, p);
             else
@@ -1423,11 +1424,11 @@ static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
 
     if ( !list_empty(&n->inflight) )
     {
-        gic_raise_inflight_irq(v, virq);
+        gic_raise_inflight_irq(v, n);
         goto out;
     }
 
-    n->priority = vgic_get_virq_priority(v, virq);
+    n->priority = vgic_get_virq_priority(v, n);
     vgic_queue_irq(v, n);
 out:
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);

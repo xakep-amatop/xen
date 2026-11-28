@@ -446,7 +446,7 @@ static void update_lpi_vgic_status(struct vcpu *v, struct pending_irq *p)
     {
         if ( !list_empty(&p->inflight) &&
              !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
-            gic_raise_guest_irq(v, p->irq, p->lpi_priority);
+            gic_raise_guest_irq(v, p);
     }
     else
         gic_remove_from_lr_pending(v, p);
@@ -587,76 +587,87 @@ static int its_handle_invall(struct virt_its *its, uint64_t *cmdptr)
 
 /* Must be called with the ITS lock held. */
 static int its_discard_event(struct virt_its *its,
-                             uint32_t vdevid, uint32_t vevid,
-                             struct vcpu *vcpu, uint32_t vlpi)
+                             uint32_t vdevid, uint32_t vevid)
 {
     struct pending_irq *p;
     unsigned long flags;
+    struct vcpu *vcpu;
+    uint32_t vlpi;
 
     ASSERT(spin_is_locked(&its->its_lock));
 
-    if ( vlpi == INVALID_LPI )
+    /*
+     * Use Xen's own bookkeeping instead of the guest's translation tables.
+     * Those tables live in guest memory, so they can be unreadable or
+     * inconsistent exactly when the device is being torn down. A stale
+     * radix entry must not outlive the pending_irq storage.
+     */
+    p = gicv3_its_get_event_pending_irq(its->d, its->doorbell_address,
+                                        vdevid, vevid);
+    if ( !p || p->irq == INVALID_LPI )
         return -ENOENT;
+
+    vlpi = p->irq;
 
     /*
-     * TODO: This relies on the VCPU being correct in the ITS tables.
-     * This can be fixed by either using a per-IRQ lock or by using
-     * the VCPU ID from the pending_irq instead.
+     * Stop new lookups before draining the vCPU queues. The slot is reset
+     * even if the tree no longer points at it, so a stale binding cannot
+     * keep the device from being retired.
      */
-    spin_lock_irqsave(&vcpu->arch.vgic.lock, flags);
+    write_lock_irqsave(&its->d->arch.vgic.pend_lpi_tree_lock, flags);
+    if ( radix_tree_lookup(&its->d->arch.vgic.pend_lpi_tree, vlpi) == p )
+        radix_tree_delete(&its->d->arch.vgic.pend_lpi_tree, vlpi);
+    write_unlock_irqrestore(&its->d->arch.vgic.pend_lpi_tree_lock, flags);
 
-    /* Remove the pending_irq from the tree. */
-    write_lock(&its->d->arch.vgic.pend_lpi_tree_lock);
-    p = radix_tree_delete(&its->d->arch.vgic.pend_lpi_tree, vlpi);
-    write_unlock(&its->d->arch.vgic.pend_lpi_tree_lock);
-
-    if ( !p )
+    /*
+     * MOVI may have changed the target while the LPI was already queued.
+     * Drain references under each queue's own lock. The LR queue is a
+     * subset of inflight_irqs, and LRs hold an INTID, not a pointer.
+     */
+    for_each_vcpu ( its->d, vcpu )
     {
-        spin_unlock_irqrestore(&vcpu->arch.vgic.lock, flags);
+        struct pending_irq *iter;
 
-        return -ENOENT;
+        spin_lock_irqsave(&vcpu->arch.vgic.lock, flags);
+        list_for_each_entry ( iter, &vcpu->arch.vgic.inflight_irqs, inflight )
+            if ( iter == p )
+            {
+                vgic_remove_irq_from_queues(vcpu, p);
+                break;
+            }
+        spin_unlock_irqrestore(&vcpu->arch.vgic.lock, flags);
     }
 
-    /* Cleanup the pending_irq and disconnect it from the LPI. */
-    vgic_remove_irq_from_queues(vcpu, p);
     vgic_init_pending_irq(p, INVALID_LPI);
 
-    spin_unlock_irqrestore(&vcpu->arch.vgic.lock, flags);
-
-    /* Remove the corresponding host LPI entry */
+    /* Remove the corresponding host LPI entry. */
     return gicv3_remove_guest_event(its->d, its->doorbell_address,
                                     vdevid, vevid);
 }
 
+/*
+ * Release the guest bindings of a device. The event count comes from Xen's
+ * record of the mapping, not from the guest's device table: that table can
+ * be unreadable, and its Size field is guest-controlled.
+ */
 static void its_unmap_device(struct virt_its *its, uint32_t devid)
 {
-    dev_table_entry_t itt;
-    uint64_t evid;
+    uint32_t evid, nr_events;
+
+    /*
+     * Take the count before the ITS lock: the accessor takes the device
+     * tree lock, and commands on this vITS are already serialised by
+     * vcmd_lock, so the device cannot go away in between.
+     */
+    nr_events = gicv3_its_get_device_events(its->d, its->doorbell_address,
+                                            devid);
 
     spin_lock(&its->its_lock);
 
-    if ( its_get_itt(its, devid, &itt) )
-        goto out;
+    for ( evid = 0; evid < nr_events; evid++ )
+        /* Don't care about errors here, clean up as much as possible. */
+        its_discard_event(its, devid, evid);
 
-    /*
-     * For DomUs we need to check that the number of events per device
-     * is really limited, otherwise looping over all events can take too
-     * long for a guest. This ASSERT can then be removed if that is
-     * covered.
-     */
-    ASSERT(is_hardware_domain(its->d));
-
-    for ( evid = 0; evid < DEV_TABLE_ITT_SIZE(itt); evid++ )
-    {
-        struct vcpu *vcpu;
-        uint32_t vlpi;
-
-        /* Clean up as much as possible. */
-        if ( read_itte(its, devid, evid, &vcpu, &vlpi) )
-            its_discard_event(its, devid, evid, vcpu, vlpi);
-    }
-
-out:
     spin_unlock(&its->its_lock);
 }
 
@@ -708,7 +719,8 @@ static int its_handle_mapd(struct virt_its *its, uint64_t *cmdptr)
         ret = gicv3_its_map_guest_device(its->d, its->doorbell_address, devid,
                                          its->doorbell_address, devid,
                                          BIT(size, UL), valid);
-        if ( ret && valid )
+        /* An already absent device has nothing left to unmap on the host. */
+        if ( ret && (valid || ret != -ENOENT) )
             goto out;
     }
 
@@ -734,6 +746,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
     struct pending_irq *pirq;
     struct vcpu *vcpu = NULL;
     struct vits_itte *entry;
+    unsigned long flags;
     int ret = -1;
 
     if ( its_cmd_get_command(cmdptr) == GITS_CMD_MAPI )
@@ -761,7 +774,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
 
     /* Sanitize collection ID and interrupt ID */
     vcpu = get_vcpu_from_collection(its, collid);
-    if ( !vcpu || intid >= its->d->arch.vgic.nr_lpis )
+    if ( !vcpu || !is_lpi(intid) || intid >= its->d->arch.vgic.nr_lpis )
     {
         spin_unlock(&its->its_lock);
         goto out;
@@ -801,9 +814,9 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
      * Now insert the pending_irq into the domain's LPI tree, so that
      * it becomes live.
      */
-    write_lock(&its->d->arch.vgic.pend_lpi_tree_lock);
+    write_lock_irqsave(&its->d->arch.vgic.pend_lpi_tree_lock, flags);
     ret = radix_tree_insert(&its->d->arch.vgic.pend_lpi_tree, intid, pirq);
-    write_unlock(&its->d->arch.vgic.pend_lpi_tree_lock);
+    write_unlock_irqrestore(&its->d->arch.vgic.pend_lpi_tree_lock, flags);
 
     if ( !ret )
     {
@@ -820,6 +833,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
      * cleanup and return an error here in any case.
      */
 out_remove_host_entry:
+    vgic_init_pending_irq(pirq, INVALID_LPI);
     gicv3_remove_guest_event(its->d, its->doorbell_address, devid, eventid);
 
 out:
@@ -900,8 +914,6 @@ static int its_handle_discard(struct virt_its *its, uint64_t *cmdptr)
     uint32_t devid = its_cmd_get_deviceid(cmdptr);
     uint32_t eventid = its_cmd_get_id(cmdptr);
     struct vits_itte *entry;
-    struct vcpu *vcpu;
-    uint32_t vlpi;
     int ret = -EINVAL;
 
     spin_lock(&its->its_lock);
@@ -910,12 +922,9 @@ static int its_handle_discard(struct virt_its *its, uint64_t *cmdptr)
     if ( !entry )
         goto out_unlock;
 
-    if ( its_resolve_itte(its, *entry, &vcpu, &vlpi) )
-    {
-        ret = its_discard_event(its, devid, eventid, vcpu, vlpi);
-        if ( !ret )
-            its_store_itte(entry, UNMAPPED_COLLECTION, INVALID_LPI);
-    }
+    ret = its_discard_event(its, devid, eventid);
+    if ( !ret )
+        its_store_itte(entry, UNMAPPED_COLLECTION, INVALID_LPI);
     its_unmap_table_entry(entry);
 
 out_unlock:

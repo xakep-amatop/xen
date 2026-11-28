@@ -15,13 +15,18 @@
 #include <xen/libfdt/libfdt.h>
 #include <xen/mm.h>
 #include <xen/rbtree.h>
+#include <xen/rcupdate.h>
 #include <xen/sched.h>
 #include <xen/sizes.h>
+#include <xen/tasklet.h>
 #include <asm/gic.h>
 #include <asm/gic_v3_defs.h>
 #include <asm/gic_v3_its.h>
 #include <asm/io.h>
 #include <asm/page.h>
+
+/* Host LPIs use the identity-mapped collection for this CPU. */
+#define HOST_LPI_CPU                    0
 
 #define ITS_CMD_QUEUE_SZ                SZ_1M
 
@@ -47,7 +52,17 @@ struct its_device {
     paddr_t guest_doorbell;             /* Identifies the virtual ITS */
     uint32_t host_devid;
     uint32_t guest_devid;
-    uint32_t eventids;                  /* Number of event IDs (MSIs) */
+    uint32_t eventids;                  /* Zero once teardown starts. */
+    uint32_t nr_events;                 /* Allocated events, never shrinks */
+    uint32_t mapped_events;             /* Prefix with a host MAPTI queued. */
+    unsigned int nr_lpi_blocks;
+    enum {
+        ITS_UNMAP_DISCARD,
+        ITS_UNMAP_SYNC,
+        ITS_UNMAP_WAIT,
+    } unmap_stage;
+    struct tasklet drain;
+    struct rcu_head rcu;
     uint32_t *host_lpi_blocks;          /* Which LPIs are used on the host */
     struct pending_irq *pend_irqs;      /* One struct per event */
 };
@@ -374,6 +389,15 @@ static int its_send_cmd_inv(struct host_its *its,
     return its_send_command(its, cmd);
 }
 
+static int its_send_cmd_discard(struct its_device *dev, uint32_t event)
+{
+    uint64_t cmd[4] = {
+        GITS_CMD_DISCARD | ((uint64_t)dev->host_devid << 32), event,
+    };
+
+    return its_send_command(dev->hw_its, cmd);
+}
+
 /* Set up the (1:1) collection mapping for the given host CPU. */
 int gicv3_its_setup_collection(unsigned int cpu)
 {
@@ -666,37 +690,92 @@ static int __init gicv3_its_init_single_its(struct host_its *hw_its)
     return 0;
 }
 
-/*
- * TODO: Investigate the interaction when a guest removes a device while
- * some LPIs are still in flight.
- */
-static int remove_mapped_guest_device(struct its_device *dev)
+static void cf_check free_its_device(struct rcu_head *head)
 {
-    int ret = 0;
+    struct its_device *dev = container_of(head, struct its_device, rcu);
     unsigned int i;
 
-    if ( dev->hw_its )
-        /* MAPD also discards all events with this device ID. */
-        ret = its_send_cmd_mapd(dev->hw_its, dev->host_devid, 0, 0, false);
-
-    for ( i = 0; i < dev->eventids / LPI_BLOCK; i++ )
+    for ( i = 0; i < dev->nr_lpi_blocks; i++ )
         gicv3_free_host_lpi_block(dev->host_lpi_blocks[i]);
-
-    /* Make sure the MAPD command above is really executed. */
-    if ( !ret )
-        ret = gicv3_its_wait_commands(dev->hw_its);
-
-    /* This should never happen, but just in case ... */
-    if ( ret && printk_ratelimit() )
-        printk(XENLOG_WARNING "Can't unmap host ITS device 0x%x\n",
-               dev->host_devid);
-
     free_xenheap_pages(dev->itt_addr, dev->itt_order);
     xfree(dev->pend_irqs);
     xfree(dev->host_lpi_blocks);
     xfree(dev);
+}
 
+static void cf_check drain_device_lpis(void *data)
+{
+    struct its_device *dev = data;
+
+    call_rcu(&dev->rcu, free_its_device);
+}
+
+/* Commands for this (vITS, DeviceID) are serialized by vcmd_lock. */
+static int remove_mapped_guest_device(struct domain *d, struct its_device *dev)
+{
+    int ret;
+
+    spin_lock(&d->arch.vgic.its_devices_lock);
+    /* Reserve the DeviceID for retries but stop event lookup. */
+    dev->eventids = 0;
+    spin_unlock(&d->arch.vgic.its_devices_lock);
+
+    /*
+     * IHI 0069H.b, 5.3.10: the ITT must have no valid event mappings
+     * when MAPD removes the device. Count each DISCARD as it is queued
+     * so an unmap retry resumes at the first outstanding translation.
+     */
+    while ( dev->mapped_events )
+    {
+        ret = its_send_cmd_discard(dev, dev->mapped_events - 1);
+        if ( ret )
+            goto failed;
+        --dev->mapped_events;
+    }
+
+    if ( dev->unmap_stage == ITS_UNMAP_DISCARD )
+    {
+        /* All host events target CPU 0. Complete the DISCARDs on that RD. */
+        ret = its_send_cmd_sync(dev->hw_its, HOST_LPI_CPU);
+        if ( ret )
+            goto failed;
+        ret = its_send_cmd_mapd(dev->hw_its, dev->host_devid, 0, 0, false);
+        if ( ret )
+            goto failed;
+        dev->unmap_stage = ITS_UNMAP_SYNC;
+    }
+    if ( dev->unmap_stage == ITS_UNMAP_SYNC )
+    {
+        ret = its_send_cmd_sync(dev->hw_its, HOST_LPI_CPU);
+        if ( ret )
+            goto failed;
+        dev->unmap_stage = ITS_UNMAP_WAIT;
+    }
+    ret = gicv3_its_wait_commands(dev->hw_its);
+    if ( ret )
+        goto failed;
+
+    /* Order the relaxed CREADR observation before releasing ownership. */
+    rmb();
+    spin_lock(&d->arch.vgic.its_devices_lock);
+    rb_erase(&dev->rbnode, &d->arch.vgic.its_devices);
+    spin_unlock(&d->arch.vgic.its_devices_lock);
+
+    /*
+     * An LPI may already be executing on CPU 0. Run there after its IRQ
+     * handler has returned, then let existing software readers finish
+     * before recycling the IDs and freeing the pending_irq storage.
+     */
+    softirq_tasklet_init(&dev->drain, drain_device_lpis, dev);
+    tasklet_schedule_on_cpu(&dev->drain, HOST_LPI_CPU);
     return 0;
+
+failed:
+    if ( printk_ratelimit() )
+        printk(XENLOG_WARNING "ITS: device %#x unmap incomplete (%d)\n",
+               dev->host_devid, ret);
+
+    return ret;
 }
 
 static struct host_its *gicv3_its_find_by_doorbell(paddr_t doorbell_address)
@@ -730,33 +809,32 @@ static int compare_its_guest_devices(struct its_device *dev,
     return 0;
 }
 
-/*
- * On the host ITS @its, map @nr_events consecutive LPIs.
- * The mapping connects a device @devid and event @eventid pair to LPI @lpi,
- * increasing both @eventid and @lpi to cover the number of requested LPIs.
- */
-static int gicv3_its_map_host_events(struct host_its *its,
-                                     uint32_t devid, uint32_t eventid,
-                                     uint32_t lpi, uint32_t nr_events)
+/* Map the next block of events of this device to consecutive host LPIs. */
+static int gicv3_its_map_host_events(struct its_device *dev, uint32_t lpi)
 {
+    struct host_its *its = dev->hw_its;
     uint32_t i;
     int ret;
 
-    for ( i = 0; i < nr_events; i++ )
+    for ( i = 0; i < LPI_BLOCK; i++ )
     {
+        uint32_t event = dev->mapped_events;
+
         /* For now we map every host LPI to host CPU 0 */
-        ret = its_send_cmd_mapti(its, devid, eventid + i, lpi + i, 0);
+        ret = its_send_cmd_mapti(its, dev->host_devid, event, lpi + i,
+                                 HOST_LPI_CPU);
         if ( ret )
             return ret;
 
-        ret = its_send_cmd_inv(its, devid, eventid + i);
+        ++dev->mapped_events;
+        ret = its_send_cmd_inv(its, dev->host_devid, event);
         if ( ret )
             return ret;
     }
 
     /* TODO: Consider using INVALL here. Didn't work on the model, though. */
 
-    ret = its_send_cmd_sync(its, 0);
+    ret = its_send_cmd_sync(its, HOST_LPI_CPU);
     if ( ret )
         return ret;
 
@@ -778,9 +856,9 @@ int gicv3_its_map_guest_device(struct domain *d,
     void *itt_addr = NULL;
     struct host_its *hw_its;
     struct its_device *dev = NULL;
-    struct rb_node **new = &d->arch.vgic.its_devices.rb_node, *parent = NULL;
-    int i, ret = -ENOENT;      /* "i" must be signed to check for >= 0 below. */
-    unsigned int memflags;
+    struct rb_node **new, *parent;
+    int ret = -ENOENT;
+    unsigned int i, memflags;
     unsigned int order;
 
     hw_its = gicv3_its_find_by_doorbell(host_doorbell);
@@ -801,11 +879,14 @@ int gicv3_its_map_guest_device(struct domain *d,
     nr_events = BIT(fls(nr_events - 1), UL);
     if ( nr_events < LPI_BLOCK )
         nr_events = LPI_BLOCK;
-    if ( nr_events >= BIT(hw_its->evid_bits, UL) )
+    if ( valid && nr_events >= BIT(hw_its->evid_bits, UL) )
         return -EINVAL;
 
-    /* check for already existing mappings */
+retry:
+    /* Check for an existing mapping or an unfinished teardown. */
     spin_lock(&d->arch.vgic.its_devices_lock);
+    new = &d->arch.vgic.its_devices.rb_node;
+    parent = NULL;
     while ( *new )
     {
         struct its_device *temp;
@@ -817,19 +898,25 @@ int gicv3_its_map_guest_device(struct domain *d,
         cmp = compare_its_guest_devices(temp, guest_doorbell, guest_devid);
         if ( !cmp )
         {
-            if ( !valid )
-                rb_erase(&temp->rbnode, &d->arch.vgic.its_devices);
-
             spin_unlock(&d->arch.vgic.its_devices_lock);
 
-            if ( valid )
+            if ( valid && temp->eventids )
             {
                 printk(XENLOG_G_WARNING "d%d tried to remap guest ITS device 0x%x to host device 0x%x\n",
                         d->domain_id, guest_devid, host_devid);
                 return -EBUSY;
             }
 
-            return remove_mapped_guest_device(temp);
+            ret = remove_mapped_guest_device(d, temp);
+
+            /*
+             * A failed creation may have left only a reservation. Finish
+             * its teardown before retrying the new mapping.
+             */
+            if ( valid && !ret )
+                goto retry;
+
+            return ret;
         }
 
         if ( cmp > 0 )
@@ -891,6 +978,7 @@ int gicv3_its_map_guest_device(struct domain *d,
     dev->guest_devid = guest_devid;
     dev->host_devid = host_devid;
     dev->eventids = nr_events;
+    dev->nr_events = nr_events;
 
     rb_link_node(&dev->rbnode, parent, new);
     rb_insert_color(&dev->rbnode, &d->arch.vgic.its_devices);
@@ -907,33 +995,17 @@ int gicv3_its_map_guest_device(struct domain *d,
         if ( ret < 0 )
             break;
 
-        ret = gicv3_its_map_host_events(hw_its, host_devid, i * LPI_BLOCK,
-                                        dev->host_lpi_blocks[i], LPI_BLOCK);
+        ++dev->nr_lpi_blocks;
+        ret = gicv3_its_map_host_events(dev, dev->host_lpi_blocks[i]);
         if ( ret < 0 )
             break;
     }
 
     if ( ret )
     {
-        spin_lock(&d->arch.vgic.its_devices_lock);
-        rb_erase(&dev->rbnode, &d->arch.vgic.its_devices);
-        spin_unlock(&d->arch.vgic.its_devices_lock);
+        int rc = remove_mapped_guest_device(d, dev);
 
-        /* Clean up all allocated host LPI blocks. */
-        for ( ; i >= 0; i-- )
-        {
-            if ( dev->host_lpi_blocks[i] )
-                gicv3_free_host_lpi_block(dev->host_lpi_blocks[i]);
-        }
-
-        /*
-         * Unmapping the device will discard all LPIs mapped so far.
-         * We are already on the failing path, so no error checking to
-         * not mask the original error value. This should never fail anyway.
-         */
-        its_send_cmd_mapd(hw_its, host_devid, 0, 0, false);
-
-        goto out;
+        return rc ?: ret;
     }
 
     return 0;
@@ -941,7 +1013,6 @@ int gicv3_its_map_guest_device(struct domain *d,
 out_unlock:
     spin_unlock(&d->arch.vgic.its_devices_lock);
 
-out:
     if ( dev )
     {
         xfree(dev->pend_irqs);
@@ -1013,6 +1084,27 @@ struct pending_irq *gicv3_its_get_event_pending_irq(struct domain *d,
     return get_event_pending_irq(d, vdoorbell_address, vdevid, eventid, NULL);
 }
 
+/*
+ * Return the number of events allocated for a guest device, or 0 when the
+ * device is not mapped. This is Xen's own record, so it stays valid while
+ * the guest's translation tables are unreadable or already inconsistent.
+ */
+uint32_t gicv3_its_get_device_events(struct domain *d,
+                                     paddr_t vdoorbell_address,
+                                     uint32_t vdevid)
+{
+    struct its_device *dev;
+    uint32_t nr_events = 0;
+
+    spin_lock(&d->arch.vgic.its_devices_lock);
+    dev = get_its_device(d, vdoorbell_address, vdevid);
+    if ( dev )
+        nr_events = dev->nr_events;
+    spin_unlock(&d->arch.vgic.its_devices_lock);
+
+    return nr_events;
+}
+
 int gicv3_remove_guest_event(struct domain *d, paddr_t vdoorbell_address,
                              uint32_t vdevid, uint32_t eventid)
 {
@@ -1049,7 +1141,7 @@ struct pending_irq *gicv3_assign_guest_event(struct domain *d,
     pirq = get_event_pending_irq(d, vdoorbell_address, vdevid, eventid,
                                  &host_lpi);
 
-    if ( !pirq )
+    if ( !pirq || pirq->irq != INVALID_LPI )
         return NULL;
 
     gicv3_lpi_update_host_entry(host_lpi, d->domain_id, virt_lpi);
