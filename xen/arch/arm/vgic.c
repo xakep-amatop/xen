@@ -925,6 +925,29 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
     }
 }
 
+#ifdef CONFIG_GICV3
+void vgic_clear_private_pending(struct vcpu *v, uint32_t mask)
+{
+    struct vgic_irq_rank *rank = v->arch.vgic.private_irqs;
+    unsigned long flags;
+
+    vgic_lock_rank(v, rank, flags);
+    spin_lock(&v->arch.vgic.lock);
+    for_each_set_bit ( irq, mask )
+    {
+        struct pending_irq *p = &v->arch.vgic.pending_irqs[irq];
+
+        /* SGIs are edge-triggered. A level PPI may still be asserted. */
+        if ( !list_empty(&p->inflight) && !p->desc &&
+             (irq < NR_GIC_SGI ||
+              vgic_get_virq_type(v, 0, irq) == IRQ_TYPE_EDGE_RISING) )
+            gic_clear_edge_pending(v, p);
+    }
+    spin_unlock(&v->arch.vgic.lock);
+    vgic_unlock_rank(v, rank, flags);
+}
+#endif
+
 void vgic_set_irqs_pending(struct vcpu *v, uint32_t r, unsigned int rank)
 {
     /* The first rank is always per-vCPU */
