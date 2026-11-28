@@ -161,25 +161,47 @@ void vgic_mmio_write_cenable(struct vcpu *vcpu,
     }
 }
 
-unsigned long vgic_mmio_read_pending(struct vcpu *vcpu,
-                                     paddr_t addr, unsigned int len)
+/*
+ * Guest entry moves edge latches into LRs. The MMIO dispatcher has made
+ * the owner fold those LRs before we sample the interrupt.
+ */
+static unsigned long vgic_mmio_read_irq_state(struct vcpu *vcpu,
+                                              paddr_t addr, unsigned int len,
+                                              bool pending)
 {
     uint32_t intid = VGIC_ADDR_TO_INTID(addr, 1);
     uint32_t value = 0;
     unsigned int i;
 
-    /* Loop over all IRQs affected by this read */
     for ( i = 0; i < len * 8; i++ )
     {
         struct vgic_irq *irq = vgic_get_irq(vcpu->domain, vcpu, intid + i);
+        unsigned long flags;
+        bool set;
 
-        if ( irq_is_pending(irq) )
-            value |= (1U << i);
+        spin_lock_irqsave(&irq->irq_lock, flags);
+        if ( !pending )
+            set = irq->active;
+        else if ( irq->hw )
+            /* A new physical request may be pending even while masked. */
+            set = irq->pending_latch ||
+                  gic_read_pending_state(irq_to_desc(irq->hwintid));
+        else
+            set = irq_is_pending(irq);
+        spin_unlock_irqrestore(&irq->irq_lock, flags);
+        if ( set )
+            value |= 1U << i;
 
         vgic_put_irq(vcpu->domain, irq);
     }
 
     return value;
+}
+
+unsigned long vgic_mmio_read_pending(struct vcpu *vcpu,
+                                     paddr_t addr, unsigned int len)
+{
+    return vgic_mmio_read_irq_state(vcpu, addr, len, true);
 }
 
 void vgic_mmio_write_spending(struct vcpu *vcpu,
@@ -288,33 +310,10 @@ void vgic_mmio_write_cpending(struct vcpu *vcpu,
     }
 }
 
-/*
- * The actual active bit for a virtual IRQ is held in the LR. Our shadow
- * copy in struct vgic_irq is only synced when needed and may not be
- * up-to-date all of the time.
- * Returning the actual active state is quite costly (stopping all
- * VCPUs processing any affected vIRQs), so we use a simple implementation
- * to get the best possible answer.
- */
 unsigned long vgic_mmio_read_active(struct vcpu *vcpu,
                                     paddr_t addr, unsigned int len)
 {
-    uint32_t intid = VGIC_ADDR_TO_INTID(addr, 1);
-    uint32_t value = 0;
-    unsigned int i;
-
-    /* Loop over all IRQs affected by this read */
-    for ( i = 0; i < len * 8; i++ )
-    {
-        struct vgic_irq *irq = vgic_get_irq(vcpu->domain, vcpu, intid + i);
-
-        if ( irq->active )
-            value |= (1U << i);
-
-        vgic_put_irq(vcpu->domain, irq);
-    }
-
-    return value;
+    return vgic_mmio_read_irq_state(vcpu, addr, len, false);
 }
 
 /*
@@ -552,7 +551,8 @@ static int dispatch_mmio_read(struct vcpu *vcpu, mmio_info_t *info,
 {
     struct vgic_io_device *iodev = priv;
     const struct vgic_register_region *region;
-    unsigned long data = 0;
+    unsigned long data;
+    bool sync;
     paddr_t addr = info->gpa;
     int len = 1U << info->dabt.size;
 
@@ -563,15 +563,30 @@ static int dispatch_mmio_read(struct vcpu *vcpu, mmio_info_t *info,
         return 0;
     }
 
-    switch (iodev->iodev_type)
+    if ( iodev->iodev_type == IODEV_REDIST )
+        vcpu = iodev->redist_vcpu;
+
+    /*
+     * A local banked read has already trapped and folded the caller's
+     * LRs. For other owners, stabilize the LRs before reading the bank.
+     * A simultaneous reader can retry the MMIO access without holding
+     * up a vCPU which is waiting for it to stop.
+     */
+    sync = (region->read == vgic_mmio_read_active ||
+            region->read == vgic_mmio_read_pending) &&
+           (vcpu != current || VGIC_ADDR_TO_INTID(addr, 1) >= VGIC_NR_PRIVATE_IRQS);
+    if ( sync )
     {
-    case IODEV_DIST:
-        data = region->read(vcpu, addr, len);
-        break;
-    case IODEV_REDIST:
-        data = region->read(iodev->redist_vcpu, addr, len);
-        break;
+        int rc = domain_pause_except_self(vcpu->domain);
+
+        if ( rc )
+            return rc;
     }
+
+    data = region->read(vcpu, addr, len);
+
+    if ( sync )
+        domain_unpause_except_self(vcpu->domain);
 
     memcpy(r, &data, len);
 
