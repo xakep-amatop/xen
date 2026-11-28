@@ -480,48 +480,55 @@ out:
     spin_unlock(&v->arch.vgic.lock);
 }
 
-#ifdef CONFIG_GICV3
-/* Clear a software edge on its queue owner. An active IRQ stays in its LR. */
-void gic_clear_edge_pending(struct vcpu *v, struct pending_irq *p)
+/*
+ * Clear the pending instance, keeping an active instance for guest EOI.
+ * Return true if a queued or LR-pending instance was removed without EOI.
+ */
+bool gic_clear_pending_irq(struct vcpu *v, struct pending_irq *p)
 {
-    ASSERT(spin_is_locked(&v->arch.vgic.lock));
-    ASSERT(!p->desc);
+    bool pending;
 
+    ASSERT(spin_is_locked(&v->arch.vgic.lock));
+
+    if ( list_empty(&p->inflight) )
+        return false;
+
+    pending = test_and_clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
     if ( test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
     {
-        struct gic_lr val;
-        unsigned int lr = p->lr;
+        unsigned int slot = p->lr;
+        uint64_t *mask = v == current ? &this_cpu(lr_mask) : &v->arch.lr_mask;
 
-        /* Only this vCPU's live LRs are accessible here. */
-        if ( v != current || lr >= gic_get_nr_lrs() ||
-             !test_bit(lr, &this_cpu(lr_mask)) )
-            return;
-
-        gic_hw_ops->read_lr(v, lr, &val);
-        if ( val.virq != p->irq || val.hw_status )
-            return;
-
-        if ( val.active )
+        ASSERT(v == current || (atomic_read(&v->pause_count) && !v->is_running));
+        if ( slot < gic_get_nr_lrs() && test_bit(slot, mask) )
         {
-            clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
-            if ( val.pending )
-            {
-                val.pending = false;
-                gic_hw_ops->write_lr(v, lr, &val);
-            }
-            return;
-        }
+            struct gic_lr lr;
 
-        gic_hw_ops->clear_lr(v, lr);
-        clear_bit(lr, &this_cpu(lr_mask));
+            gic_hw_ops->read_lr(v, slot, &lr);
+            ASSERT((!lr.active && !lr.pending) || lr.virq == p->irq);
+            if ( lr.active )
+            {
+                if ( lr.pending )
+                {
+                    lr.pending = false;
+                    gic_hw_ops->write_lr(v, slot, &lr);
+                }
+                return false;
+            }
+
+            pending |= lr.pending;
+            gic_hw_ops->clear_lr(v, slot);
+            clear_bit(slot, mask);
+        }
         clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
         clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
         p->lr = GIC_INVALID_LR;
     }
 
-    vgic_remove_irq_from_queues(v, p);
+    list_del_init(&p->inflight);
+    gic_remove_from_lr_pending(v, p);
+    return pending;
 }
-#endif
 
 /**
  * vgic_vcpu_pending_irq() - determine if interrupts need to be injected

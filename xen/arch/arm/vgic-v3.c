@@ -870,9 +870,7 @@ static int __vgic_v3_distr_common_mmio_write(const char *name, struct vcpu *v,
                                        GICD_ICPENDRnE);
         if ( rank == NULL ) goto write_ignore;
 
-        vgic_check_inflight_irqs_pending(v, rank->index, r);
-
-        goto write_ignore;
+        return vgic_clear_irqs_pending(v, rank, r);
 
     case VRANGE32(GICD_ISACTIVER, GICD_ISACTIVERN):
     case VRANGE32(GICD_ISACTIVERnE, GICD_ISACTIVERnEN):
@@ -1056,17 +1054,13 @@ static int vgic_v3_rdistr_sgi_mmio_write(struct vcpu *v, mmio_info_t *info,
     case VREG32(GICR_ICFGR1):
     case VRANGE32(GICR_IPRIORITYR0, GICR_IPRIORITYR7):
     case VREG32(GICR_ISPENDR0):
+    case VREG32(GICR_ICPENDR0):
          /*
           * Above registers offset are common with GICD.
           * So handle common with GICD handling
           */
         return __vgic_v3_distr_common_mmio_write("vGICR: SGI", v,
                                                  info, gicr_reg, r);
-
-    case VREG32(GICR_ICPENDR0):
-        if ( dabt.size != DABT_WORD ) goto bad_width;
-        vgic_clear_private_pending(v, r);
-        return 1;
 
     case VREG32(GICR_IGRPMODR0):
         /* We do not implement security extensions for guests, write ignore */
@@ -1475,11 +1469,16 @@ static int vgic_v3_distr_mmio_write(struct vcpu *v, mmio_info_t *info,
     case VRANGE32(0x005C, 0x007C):
         goto write_reserved;
 
+    /* Private pending state is controlled through the Redistributor. */
+    case VREG32(GICD_ISPENDR):
+    case VREG32(GICD_ICPENDR):
+        goto write_ignore_32;
+
     case VRANGE32(GICD_IGROUPR, GICD_IGROUPRN):
     case VRANGE32(GICD_ISENABLER, GICD_ISENABLERN):
     case VRANGE32(GICD_ICENABLER, GICD_ICENABLERN):
-    case VRANGE32(GICD_ISPENDR, GICD_ISPENDRN):
-    case VRANGE32(GICD_ICPENDR, GICD_ICPENDRN):
+    case VRANGE32(GICD_ISPENDR + 4, GICD_ISPENDRN):
+    case VRANGE32(GICD_ICPENDR + 4, GICD_ICPENDRN):
     case VRANGE32(GICD_ISACTIVER, GICD_ISACTIVERN):
     case VRANGE32(GICD_ICACTIVER, GICD_ICACTIVERN):
     case VRANGE32(GICD_IPRIORITYR, GICD_IPRIORITYRN):

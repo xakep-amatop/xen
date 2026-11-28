@@ -359,10 +359,9 @@ extern void vgic_disable_irqs(struct vcpu *v, uint32_t r, unsigned int n);
 extern void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n);
 extern void vgic_set_irqs_pending(struct vcpu *v, uint32_t r,
                                   unsigned int rank);
-#ifdef CONFIG_GICV3
-void vgic_clear_private_pending(struct vcpu *v, uint32_t mask);
-void gic_clear_edge_pending(struct vcpu *v, struct pending_irq *p);
-#endif
+int vgic_clear_irqs_pending(struct vcpu *v, struct vgic_irq_rank *rank,
+                            uint32_t mask);
+bool gic_clear_pending_irq(struct vcpu *v, struct pending_irq *p);
 extern void register_vgic_ops(struct domain *d, const struct vgic_ops *ops);
 int vgic_v2_init(struct domain *d, unsigned int *mmio_count);
 int vgic_v3_init(struct domain *d, unsigned int *mmio_count);
@@ -372,8 +371,6 @@ extern bool vgic_to_sgi(struct vcpu *v, register_t sgir,
                         const struct sgi_target *target);
 void vgic_migrate_irq(struct vgic_irq_rank *rank, struct vcpu *new,
                       unsigned int irq);
-extern void vgic_check_inflight_irqs_pending(struct vcpu *v,
-                                             unsigned int rank, uint32_t r);
 
 #endif /* !CONFIG_NEW_VGIC */
 

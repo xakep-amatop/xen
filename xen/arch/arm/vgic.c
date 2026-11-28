@@ -925,28 +925,50 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
     }
 }
 
-#ifdef CONFIG_GICV3
-void vgic_clear_private_pending(struct vcpu *v, uint32_t mask)
+static void vgic_clear_one_pending(struct vcpu *v, struct vgic_irq_rank *rank,
+                                   unsigned int bit)
 {
-    struct vgic_irq_rank *rank = v->arch.vgic.private_irqs;
+    unsigned int irq = rank->index * NR_INTERRUPT_PER_RANK + bit;
+    struct pending_irq *p = irq_to_pending(v, irq);
+    struct vcpu *owner;
     unsigned long flags;
 
     vgic_lock_rank(v, rank, flags);
-    spin_lock(&v->arch.vgic.lock);
-    for_each_set_bit ( irq, mask )
-    {
-        struct pending_irq *p = &v->arch.vgic.pending_irqs[irq];
-
-        /* SGIs are edge-triggered. A level PPI may still be asserted. */
-        if ( !list_empty(&p->inflight) && !p->desc &&
-             (irq < NR_GIC_SGI ||
-              vgic_get_virq_type(v, 0, irq) == IRQ_TYPE_EDGE_RISING) )
-            gic_clear_edge_pending(v, p);
-    }
-    spin_unlock(&v->arch.vgic.lock);
+    spin_lock(&rank->route_lock);
+    owner = rank->index ? v->domain->vcpu[rank->owner[bit]] : v;
+    spin_lock(&owner->arch.vgic.lock);
+    if ( !p->desc && (irq < NR_GIC_SGI ||
+         vgic_get_virq_type(v, rank->index, bit) == IRQ_TYPE_EDGE_RISING) )
+        gic_clear_pending_irq(owner, p);
+    spin_unlock(&owner->arch.vgic.lock);
+    spin_unlock(&rank->route_lock);
     vgic_unlock_rank(v, rank, flags);
 }
-#endif
+
+int vgic_clear_irqs_pending(struct vcpu *v, struct vgic_irq_rank *rank,
+                            uint32_t mask)
+{
+    bool pause = rank->index || v != current;
+
+    if ( !mask )
+        return 1;
+
+    /* Complete the pause before applying any bit of a retryable write. */
+    if ( pause )
+    {
+        int rc = domain_pause_except_self(v->domain);
+
+        if ( rc )
+            return rc;
+    }
+
+    for_each_set_bit ( bit, mask )
+        vgic_clear_one_pending(v, rank, bit);
+
+    if ( pause )
+        domain_unpause_except_self(v->domain);
+    return 1;
+}
 
 void vgic_set_irqs_pending(struct vcpu *v, uint32_t r, unsigned int rank)
 {
@@ -1361,28 +1383,6 @@ unsigned int vgic_max_vcpus(unsigned int domctl_vgic_version)
 
     default:
         return 0;
-    }
-}
-
-void vgic_check_inflight_irqs_pending(struct vcpu *v, unsigned int rank, uint32_t r)
-{
-    for_each_set_bit ( i, r )
-    {
-        struct pending_irq *p;
-        struct vcpu *v_target;
-        unsigned long flags;
-        unsigned int irq = i + 32 * rank;
-
-        v_target = vgic_lock_irq_owner(v, irq, &flags);
-
-        p = irq_to_pending(v_target, irq);
-
-        if ( p && !list_empty(&p->inflight) )
-            printk(XENLOG_G_WARNING
-                   "%pv trying to clear pending interrupt %u.\n",
-                   v, irq);
-
-        spin_unlock_irqrestore(&v_target->arch.vgic.lock, flags);
     }
 }
 

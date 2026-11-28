@@ -481,9 +481,7 @@ static int vgic_v2_distr_mmio_write(struct vcpu *v, mmio_info_t *info,
 
         if ( !rank->index )
             r &= GENMASK(31, NR_GIC_SGI);
-        vgic_check_inflight_irqs_pending(v, rank->index, r);
-
-        goto write_ignore;
+        return vgic_clear_irqs_pending(v, rank, r);
 
     case VRANGE32(GICD_ISACTIVER, GICD_ISACTIVERN):
         if ( dabt.size != DABT_WORD ) goto bad_width;
