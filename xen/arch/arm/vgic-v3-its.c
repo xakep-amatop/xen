@@ -52,10 +52,10 @@ struct virt_its {
     spinlock_t vcmd_lock;       /* Protects the virtual command buffer, which */
     uint64_t cwriter;           /* consists of CWRITER and CREADR and those   */
     uint64_t creadr;            /* shadow variables cwriter and creadr. */
-    struct tasklet movi_tasklet;
-    /* While movi_src is set, this command owns the slot at CREADR. */
-    struct vcpu *movi_src, *movi_dst;
-    uint64_t movi_cmd[4];
+    struct tasklet move_tasklet;
+    /* While move_src is set, this command owns the slot at CREADR. */
+    struct vcpu *move_src, *move_dst;
+    uint64_t move_cmd[4];
     /* Protects the rest of this structure, including the ITS tables. */
     spinlock_t its_lock;
     uint64_t cbaser;
@@ -866,6 +866,36 @@ out:
     return ret;
 }
 
+/* Keep CREADR at this command until both CPU interfaces are quiescent. */
+static int its_defer_move(struct virt_its *its, struct vcpu *src,
+                          struct vcpu *dst, const uint64_t *cmd)
+{
+    ASSERT(spin_is_locked(&its->vcmd_lock));
+    ASSERT(!its->move_src && src != dst);
+    its->move_src = src;
+    its->move_dst = dst;
+    memcpy(its->move_cmd, cmd, sizeof(its->move_cmd));
+    tasklet_schedule(&its->move_tasklet);
+    return -EAGAIN;
+}
+
+/* PTA is zero: the two RDbase fields contain Redistributor numbers. */
+static int its_handle_movall(struct virt_its *its, uint64_t *cmd)
+{
+    uint64_t src = its_cmd_mask_field(cmd, 2, 16, 36);
+    uint64_t dst = its_cmd_mask_field(cmd, 3, 16, 36);
+    struct vcpu *old, *new;
+
+    if ( src >= its->d->max_vcpus || dst >= its->d->max_vcpus )
+        return -ENOENT;
+    old = domain_vcpu(its->d, src);
+    new = domain_vcpu(its->d, dst);
+    if ( !old || !new )
+        return -ENOENT;
+
+    return old == new ? 0 : its_defer_move(its, old, new, cmd);
+}
+
 static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
 {
     uint32_t devid = its_cmd_get_deviceid(cmdptr);
@@ -897,10 +927,10 @@ static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
     spin_lock_irqsave(&its->d->arch.vgic.lpi_route_lock, flags);
     src = domain_vcpu(its->d, p->lpi_vcpu_id);
     /* Recheck the guest tables before using the saved CPU interfaces. */
-    if ( src && (!its->movi_src ||
-                 (src == its->movi_src && dst == its->movi_dst)) )
+    if ( src && (!its->move_src ||
+                 (src == its->move_src && dst == its->move_dst)) )
     {
-        ret = vgic_move_lpi(src, dst, p, its->movi_src != NULL);
+        ret = vgic_move_lpi(src, dst, p, its->move_src != NULL);
         if ( ret >= 0 )
         {
             vits_lpi(p)->collection = collid;
@@ -908,12 +938,7 @@ static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
             its_store_itte(entry, collid, vlpi);
         }
         else if ( ret == -EAGAIN )
-        {
-            its->movi_src = src;
-            its->movi_dst = dst;
-            memcpy(its->movi_cmd, cmdptr, sizeof(its->movi_cmd));
-            tasklet_schedule(&its->movi_tasklet);
-        }
+            ret = its_defer_move(its, src, dst, cmdptr);
     }
     spin_unlock_irqrestore(&its->d->arch.vgic.lpi_route_lock, flags);
 
@@ -991,7 +1016,7 @@ static int vgic_its_handle_cmds(struct domain *d, struct virt_its *its)
     if ( its->cwriter >= ITS_CMD_BUFFER_SIZE(its->cbaser) )
         return -1;
 
-    while ( !its->movi_src && its->creadr != its->cwriter )
+    while ( !its->move_src && its->creadr != its->cwriter )
     {
         int ret;
 
@@ -1028,12 +1053,10 @@ static int vgic_its_handle_cmds(struct domain *d, struct virt_its *its)
             ret = its_handle_mapti(its, command);
             break;
         case GITS_CMD_MOVALL:
-            gdprintk(XENLOG_G_INFO, "vGITS: ignoring MOVALL command\n");
+            ret = its_handle_movall(its, command);
             break;
         case GITS_CMD_MOVI:
             ret = its_handle_movi(its, command);
-            if ( ret == -EAGAIN )
-                return 0;
             break;
         case GITS_CMD_SYNC:
             /* All earlier commands have completed before reaching SYNC. */
@@ -1044,6 +1067,8 @@ static int vgic_its_handle_cmds(struct domain *d, struct virt_its *its)
             break;
         }
 
+        if ( its->move_src )
+            return 0;
         its_finish_command(its, command, ret);
     }
 
@@ -1053,21 +1078,26 @@ static int vgic_its_handle_cmds(struct domain *d, struct virt_its *its)
 /*
  * A guest vCPU cannot wait for another CPU interface with vcmd_lock held.
  * Run on the idle vCPU so even the vCPU that rang the doorbell can be paused.
- * Other doorbells may extend the queue while this MOVI remains at its head.
+ * Other doorbells may extend the queue while the move remains at its head.
  */
-static void cf_check its_finish_movi(void *data)
+static void cf_check its_finish_move(void *data)
 {
     struct virt_its *its = data;
-    struct vcpu *src = its->movi_src, *dst = its->movi_dst;
-    int ret;
+    struct vcpu *src = its->move_src, *dst = its->move_dst;
+    int ret = 0;
+    bool all = its_cmd_get_command(its->move_cmd) == GITS_CMD_MOVALL;
 
     vcpu_pause(src);
     vcpu_pause(dst);
+    if ( all )
+        vgic_move_all_lpis(src, dst);
+
     spin_lock(&its->vcmd_lock);
-    ret = its_handle_movi(its, its->movi_cmd);
+    if ( !all )
+        ret = its_handle_movi(its, its->move_cmd);
     ASSERT(ret != -EAGAIN);
-    its_finish_command(its, its->movi_cmd, ret);
-    its->movi_src = NULL;
+    its_finish_command(its, its->move_cmd, ret);
+    its->move_src = NULL;
     spin_unlock(&its->vcmd_lock);
     vcpu_unpause(dst);
     vcpu_unpause(src);
@@ -1107,7 +1137,7 @@ static int vgic_v3_its_mmio_read(struct vcpu *v, mmio_info_t *info,
         have_cmd_lock = spin_trylock(&its->vcmd_lock);
         reg = its->enabled ? GITS_CTLR_ENABLE : 0;
 
-        if ( have_cmd_lock && !its->movi_src && its->cwriter == its->creadr )
+        if ( have_cmd_lock && !its->move_src && its->cwriter == its->creadr )
             reg |= GITS_CTLR_QUIESCENT;
 
         if ( have_cmd_lock )
@@ -1352,7 +1382,7 @@ static int vgic_v3_its_mmio_write(struct vcpu *v, mmio_info_t *info,
          * the ITS while commands are still processed.
          */
         spin_lock(&its->vcmd_lock);
-        if ( its->movi_src && !(r & GITS_CTLR_ENABLE) )
+        if ( its->move_src && !(r & GITS_CTLR_ENABLE) )
         {
             spin_unlock(&its->vcmd_lock);
             return -ERESTART;
@@ -1594,7 +1624,7 @@ static int vgic_v3_its_init_virtual(struct domain *d, paddr_t guest_addr,
     its->devid_bits = devid_bits;
     its->evid_bits = evid_bits;
     spin_lock_init(&its->vcmd_lock);
-    tasklet_init(&its->movi_tasklet, its_finish_movi, its);
+    tasklet_init(&its->move_tasklet, its_finish_move, its);
     spin_lock_init(&its->its_lock);
     INIT_LIST_HEAD(&its->mapped_lpis);
 
@@ -1684,7 +1714,7 @@ void vgic_v3_its_stop(struct domain *d)
     if ( list_head_is_null(&d->arch.vgic.vits_list) )
         return;
     list_for_each_entry ( its, &d->arch.vgic.vits_list, vits_list )
-        tasklet_kill(&its->movi_tasklet);
+        tasklet_kill(&its->move_tasklet);
 }
 
 void vgic_v3_its_free_domain(struct domain *d)

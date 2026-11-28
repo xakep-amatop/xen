@@ -716,6 +716,29 @@ static void vgic_queue_irq(struct vcpu *v, struct pending_irq *p)
 }
 
 #ifdef CONFIG_HAS_ITS
+/* Called with the route lock and both queue locks held. */
+static bool vgic_transfer_lpi(struct vcpu *old, struct vcpu *new,
+                              struct pending_irq *p)
+{
+    bool pending = gic_clear_pending_irq(old, p);
+
+    write_atomic(&p->lpi_vcpu_id, new->vcpu_id);
+
+    /* Check for a stale LR for this INTID on its new owner at next fill. */
+    set_bit(GIC_IRQ_GUEST_PRISTINE_LPI, &p->status);
+
+    /* A move may discard pending state if the destination RD has LPIs disabled. */
+    if ( pending && (new->arch.vgic.flags & VGIC_V3_LPIS_ENABLED) )
+    {
+        /* Keep the one pending bit even while the LPI is individually masked. */
+        set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+        vgic_queue_irq(new, p);
+        return test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
+               read_atomic(&new->domain->arch.vgic.enabled);
+    }
+    return false;
+}
+
 /*
  * MOVI holds lpi_route_lock to exclude new injections during this handoff.
  * Quiesce a live remote CPU interface before retrieving or forwarding an LPI.
@@ -724,7 +747,6 @@ int vgic_move_lpi(struct vcpu *old, struct vcpu *new, struct pending_irq *p,
                   bool quiesced)
 {
     struct vcpu *first, *second;
-    bool pending;
     int rc = 0;
 
     ASSERT(old->domain == new->domain && is_lpi(p->irq) && !p->desc);
@@ -749,21 +771,7 @@ int vgic_move_lpi(struct vcpu *old, struct vcpu *new, struct pending_irq *p,
         goto out;
     }
 
-    pending = gic_clear_pending_irq(old, p);
-    write_atomic(&p->lpi_vcpu_id, new->vcpu_id);
-
-    /* Check for a stale LR for this INTID on its new owner at next fill. */
-    set_bit(GIC_IRQ_GUEST_PRISTINE_LPI, &p->status);
-
-    /* MOVI may discard pending state if the destination RD has LPIs disabled. */
-    if ( pending && (new->arch.vgic.flags & VGIC_V3_LPIS_ENABLED) )
-    {
-        /* Keep the one pending bit even while the LPI is individually masked. */
-        set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
-        vgic_queue_irq(new, p);
-        rc = test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
-             read_atomic(&new->domain->arch.vgic.enabled);
-    }
+    rc = vgic_transfer_lpi(old, new, p);
 
  out:
     spin_unlock(&second->arch.vgic.lock);
@@ -788,6 +796,57 @@ unsigned int vgic_get_lpi_batch(struct vgic_dist *dist,
     return nr;
 }
 
+/* Both vCPUs are paused by the ITS move tasklet. */
+void vgic_move_all_lpis(struct vcpu *old, struct vcpu *new)
+{
+    struct vgic_dist *dist = &old->domain->arch.vgic;
+    struct vcpu *first = old->vcpu_id < new->vcpu_id ? old : new;
+    struct vcpu *second = first == old ? new : old;
+    struct pending_irq *batch[16];
+    unsigned long next = LPI_OFFSET, flags;
+    unsigned int nr, i;
+    bool kick = false;
+
+    ASSERT(old != new && old->domain == new->domain);
+    ASSERT(atomic_read(&old->pause_count) && !old->is_running);
+    ASSERT(atomic_read(&new->pause_count) && !new->is_running);
+
+    do
+    {
+        /* DISCARD takes the route lock before unpublishing an event. */
+        spin_lock_irqsave(&dist->lpi_route_lock, flags);
+        nr = vgic_get_lpi_batch(dist, batch, ARRAY_SIZE(batch), &next);
+
+        spin_lock(&first->arch.vgic.lock);
+        spin_lock(&second->arch.vgic.lock);
+        for ( i = 0; i < nr; ++i )
+        {
+            struct pending_irq *p = batch[i];
+            uint32_t pending;
+
+            if ( p->lpi_vcpu_id != old->vcpu_id )
+                continue;
+
+            /*
+             * A remapped event may already have been acknowledged. Retire
+             * its old LR while keeping the running priority until EOI.
+             * Leave other idle events and their routes alone.
+             */
+            if ( read_atomic(&vits_lpi(p)->target) != new->vcpu_id &&
+                 (!vgic_sample_irq(old, p, VGIC_PENDING, true, &pending) ||
+                  !pending) )
+                continue;
+
+            kick |= vgic_transfer_lpi(old, new, p);
+        }
+        spin_unlock(&second->arch.vgic.lock);
+        spin_unlock(&first->arch.vgic.lock);
+        spin_unlock_irqrestore(&dist->lpi_route_lock, flags);
+    } while ( nr == ARRAY_SIZE(batch) );
+
+    if ( kick )
+        vcpu_kick(new);
+}
 #endif
 
 /* The route lock spans the handoff between the two queue locks. */

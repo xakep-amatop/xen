@@ -398,6 +398,7 @@ int vgic_move_lpi(struct vcpu *old, struct vcpu *new, struct pending_irq *p,
 unsigned int vgic_get_lpi_batch(struct vgic_dist *dist,
                                 struct pending_irq **batch, unsigned int size,
                                 unsigned long *next);
+void vgic_move_all_lpis(struct vcpu *old, struct vcpu *new);
 #endif
 void vgic_migrate_irq(struct vgic_irq_rank *rank, struct vcpu *new,
                       unsigned int irq);
