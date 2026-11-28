@@ -155,27 +155,6 @@ static void vgic_store_itargetsr(struct domain *d, struct vgic_irq_rank *rank,
     }
 }
 
-static uint32_t vgic_v2_read_private_active(struct vcpu *v)
-{
-    unsigned long flags;
-    uint32_t active = 0;
-
-    /* Bank zero belongs to the vCPU which trapped on this read. */
-    ASSERT(v == current);
-    spin_lock_irqsave(&v->arch.vgic.lock, flags);
-    for_each_set_bit ( i, this_cpu(lr_mask) )
-    {
-        struct gic_lr lr;
-
-        gic_hw_ops->read_lr(v, i, &lr);
-        if ( lr.active && lr.virq < NR_LOCAL_IRQS )
-            active |= BIT(lr.virq, U);
-    }
-    spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
-
-    return active;
-}
-
 static int vgic_v2_distr_mmio_read(struct vcpu *v, mmio_info_t *info,
                                    register_t *r, void *priv)
 {
@@ -255,18 +234,11 @@ static int vgic_v2_distr_mmio_read(struct vcpu *v, mmio_info_t *info,
         vgic_unlock_rank(v, rank, flags);
         return 1;
 
-    /* Read the pending status of an IRQ via GICD is not supported */
-    case VRANGE32(GICD_ISPENDR, GICD_ISPENDRN):
-    case VRANGE32(GICD_ICPENDR, GICD_ICPENDRN):
-        goto read_as_zero;
-
-    case VRANGE32(GICD_ISACTIVER, GICD_ISACTIVERN):
-    case VRANGE32(GICD_ICACTIVER, GICD_ICACTIVERN):
-        if ( dabt.size != DABT_WORD ||
-             (gicd_reg != GICD_ISACTIVER && gicd_reg != GICD_ICACTIVER) )
+    case VRANGE32(GICD_ISPENDR, GICD_ICPENDRN):
+    case VRANGE32(GICD_ISACTIVER, GICD_ICACTIVERN):
+        if ( dabt.size != DABT_WORD || (gicd_reg & 3) )
             goto read_as_zero;
-        *r = vgic_v2_read_private_active(v);
-        return 1;
+        return vgic_read_irq_state(v, gicd_reg, sizeof(uint32_t), r);
 
     case VRANGE32(GICD_IPRIORITYR, GICD_IPRIORITYRN):
     {
@@ -339,10 +311,12 @@ static int vgic_v2_distr_mmio_read(struct vcpu *v, mmio_info_t *info,
     case VRANGE32(0xF04, 0xF0C):
         goto read_reserved;
 
-    /* Setting/Clearing the SGI pending bit via GICD is not supported */
     case VRANGE32(GICD_CPENDSGIR, GICD_CPENDSGIRN):
     case VRANGE32(GICD_SPENDSGIR, GICD_SPENDSGIRN):
-        goto read_as_zero;
+        if ( dabt.size != DABT_BYTE &&
+             (dabt.size != DABT_WORD || (gicd_reg & 3)) )
+            goto read_as_zero;
+        return vgic_read_irq_state(v, gicd_reg, 1U << dabt.size, r);
 
     case VRANGE32(0xF30, 0xFCC):
         goto read_reserved;

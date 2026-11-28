@@ -22,6 +22,7 @@
 
 #include <asm/mmio.h>
 #include <asm/gic.h>
+#include <asm/gic_v3_defs.h>
 #include <asm/vgic.h>
 
 
@@ -449,6 +450,144 @@ struct vcpu *vgic_get_target_vcpu(struct vcpu *v, unsigned int virq)
     struct vgic_irq_rank *rank = vgic_rank_irq(v, virq);
     int target = read_atomic(&rank->vcpu[virq & INTERRUPT_RANK_MASK]);
     return v->domain->vcpu[target];
+}
+
+enum vgic_state_field
+{
+    VGIC_PENDING,
+    VGIC_ACTIVE,
+    VGIC_SGI_SOURCES,
+};
+
+/* The rank lock stabilizes the physical mapping; the owner lock protects p. */
+static bool vgic_sample_irq(struct vcpu *owner, struct pending_irq *p,
+                            enum vgic_state_field field, bool paused,
+                            uint32_t *value)
+{
+    struct gic_lr lr = { 0 };
+    bool inflight = !list_empty(&p->inflight);
+
+    if ( inflight && test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
+    {
+        uint64_t mask;
+
+        if ( owner != current && !paused )
+            return false;
+
+        mask = owner == current ? this_cpu(lr_mask) : owner->arch.lr_mask;
+        if ( p->lr < gic_get_nr_lrs() && (mask & BIT(p->lr, ULL)) )
+        {
+            gic_hw_ops->read_lr(owner, p->lr, &lr);
+            /* An inactive slot need not retain its INTID. */
+            ASSERT((!lr.pending && !lr.active) || lr.virq == p->irq);
+        }
+    }
+
+    if ( field == VGIC_ACTIVE )
+        *value = lr.active;
+    else if ( p->irq < NR_GIC_SGI && owner->domain->arch.vgic.version == GIC_V2 )
+    {
+        uint8_t sources = owner->arch.vgic.sgi_sources[p->irq];
+
+        if ( lr.pending )
+            sources |= BIT(lr.virt.source, U);
+        *value = field == VGIC_SGI_SOURCES ? sources : !!sources;
+    }
+    else
+        *value = lr.pending ||
+                 (inflight && test_bit(GIC_IRQ_GUEST_QUEUED, &p->status)) ||
+                 (p->desc && gic_read_pending_state(p->desc));
+
+    return true;
+}
+
+static bool vgic_sample_bank(struct vcpu *v, struct vgic_irq_rank *rank,
+                             unsigned int first, unsigned int nr,
+                             enum vgic_state_field field, bool paused,
+                             register_t *r)
+{
+    unsigned long flags;
+    unsigned int i;
+    uint32_t word = 0;
+    bool sampled = true;
+
+    vgic_lock_rank(v, rank, flags);
+    spin_lock(&rank->route_lock);
+    for ( i = 0; i < nr && vgic_is_valid_line(v->domain, first + i); ++i )
+    {
+        unsigned int irq = first + i;
+        struct vcpu *owner = rank->index
+            ? v->domain->vcpu[rank->owner[irq & INTERRUPT_RANK_MASK]] : v;
+        struct pending_irq *p = irq_to_pending(owner, irq);
+        uint32_t value;
+
+        spin_lock(&owner->arch.vgic.lock);
+        sampled = vgic_sample_irq(owner, p, field, paused, &value);
+        spin_unlock(&owner->arch.vgic.lock);
+        if ( !sampled )
+            break;
+        word |= value << (field == VGIC_SGI_SOURCES ? 8 * i : i);
+    }
+    spin_unlock(&rank->route_lock);
+    vgic_unlock_rank(v, rank, flags);
+    if ( sampled )
+        *r = word;
+
+    return sampled;
+}
+
+/* Called only for the pending/active arrays and the two GICv2 sender arrays. */
+int vgic_read_irq_state(struct vcpu *v, unsigned int reg, unsigned int bytes,
+                        register_t *r)
+{
+    struct vgic_irq_rank *rank;
+    unsigned int first, nr;
+    enum vgic_state_field field;
+    int rc;
+
+    if ( reg >= GICD_CPENDSGIR && reg < GICD_SPENDSGIR + NR_GIC_SGI )
+    {
+        /* One byte per SGI, or four sender bitmaps in a word. */
+        first = reg & (NR_GIC_SGI - 1);
+        nr = bytes;
+        field = VGIC_SGI_SOURCES;
+    }
+    else
+    {
+        bool extended = reg >= GICD_ISPENDRnE;
+        unsigned int active_base = extended ? GICD_ISACTIVERnE : GICD_ISACTIVER;
+
+        /* Each set/clear alias starts on a 32-word boundary. */
+        first = ((reg / sizeof(uint32_t)) % 32) * NR_INTERRUPT_PER_RANK;
+        if ( extended )
+            first += ESPI_BASE_INTID;
+        nr = NR_INTERRUPT_PER_RANK;
+        field = reg >= active_base ? VGIC_ACTIVE : VGIC_PENDING;
+    }
+
+    rank = vgic_rank_irq(v, first);
+    if ( !rank )
+    {
+        *r = 0;
+        return 1;
+    }
+
+    /* Most banks have no remote resident IRQ. Read those without a pause. */
+    if ( vgic_sample_bank(v, rank, first, nr, field, false, r) )
+        return 1;
+
+    /*
+     * An owner can acknowledge or deactivate an LR without trapping. Stop
+     * the other vCPUs once for the whole word, then look up the owners again.
+     * A competing reader must retry with no rank or vCPU lock held.
+     */
+    rc = domain_pause_except_self(v->domain);
+    if ( rc )
+        return rc;
+
+    vgic_sample_bank(v, rank, first, nr, field, true, r);
+    domain_unpause_except_self(v->domain);
+    return 1;
 }
 
 /* Insert in priority order while the owner lock protects both lists. */

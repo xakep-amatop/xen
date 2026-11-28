@@ -735,19 +735,15 @@ static int __vgic_v3_distr_common_mmio_read(const char *name, struct vcpu *v,
         vgic_unlock_rank(v, rank, flags);
         return 1;
 
-    /* Read the pending status of an IRQ via GICD/GICR is not supported */
-    case VRANGE32(GICD_ISPENDR, GICD_ISPENDRN):
-    case VRANGE32(GICD_ICPENDR, GICD_ICPENDRN):
+    case VRANGE32(GICD_ISPENDR, GICD_ICPENDRN):
+    case VRANGE32(GICD_ISACTIVER, GICD_ICACTIVERN):
     case VRANGE32(GICD_ISPENDRnE, GICD_ISPENDRnEN):
     case VRANGE32(GICD_ICPENDRnE, GICD_ICPENDRnEN):
-        goto read_as_zero;
-
-    /* Read the active status of an IRQ via GICD/GICR is not supported */
-    case VRANGE32(GICD_ISACTIVER, GICD_ISACTIVERN):
-    case VRANGE32(GICD_ICACTIVER, GICD_ICACTIVERN):
     case VRANGE32(GICD_ISACTIVERnE, GICD_ISACTIVERnEN):
     case VRANGE32(GICD_ICACTIVERnE, GICD_ICACTIVERnEN):
-        goto read_as_zero;
+        if ( dabt.size != DABT_WORD || (reg & 3) )
+            goto read_as_zero;
+        return vgic_read_irq_state(v, reg, sizeof(uint32_t), r);
 
     case VRANGE32(GICD_IPRIORITYR, GICD_IPRIORITYRN):
     case VRANGE32(GICD_IPRIORITYRnE, GICD_IPRIORITYRnEN):
@@ -982,6 +978,8 @@ static int vgic_v3_rdistr_sgi_mmio_read(struct vcpu *v, mmio_info_t *info,
     case VREG32(GICR_IGROUPR0):
     case VREG32(GICR_ISENABLER0):
     case VREG32(GICR_ICENABLER0):
+    case VREG32(GICR_ISPENDR0):
+    case VREG32(GICR_ICPENDR0):
     case VREG32(GICR_ISACTIVER0):
     case VREG32(GICR_ICACTIVER0):
     case VRANGE32(GICR_IPRIORITYR0, GICR_IPRIORITYR7):
@@ -992,11 +990,6 @@ static int vgic_v3_rdistr_sgi_mmio_read(struct vcpu *v, mmio_info_t *info,
           */
         return __vgic_v3_distr_common_mmio_read("vGICR: SGI", v, info,
                                                 gicr_reg, r);
-
-    /* Read the pending status of an SGI is via GICR is not supported */
-    case VREG32(GICR_ISPENDR0):
-    case VREG32(GICR_ICPENDR0):
-        goto read_as_zero;
 
     case VREG32(GICR_IGRPMODR0):
         /* We do not implement security extensions for guests, read zero */
@@ -1283,13 +1276,20 @@ static int vgic_v3_distr_mmio_read(struct vcpu *v, mmio_info_t *info,
     case VRANGE32(0x005C, 0x007C):
         goto read_reserved;
 
+    /* With affinity routing the private IRQ state is in the Redistributor. */
+    case VREG32(GICD_ISPENDR):
+    case VREG32(GICD_ICPENDR):
+    case VREG32(GICD_ISACTIVER):
+    case VREG32(GICD_ICACTIVER):
+        goto read_as_zero;
+
     case VRANGE32(GICD_IGROUPR, GICD_IGROUPRN):
     case VRANGE32(GICD_ISENABLER, GICD_ISENABLERN):
     case VRANGE32(GICD_ICENABLER, GICD_ICENABLERN):
-    case VRANGE32(GICD_ISPENDR, GICD_ISPENDRN):
-    case VRANGE32(GICD_ICPENDR, GICD_ICPENDRN):
-    case VRANGE32(GICD_ISACTIVER, GICD_ISACTIVERN):
-    case VRANGE32(GICD_ICACTIVER, GICD_ICACTIVERN):
+    case VRANGE32(GICD_ISPENDR + 4, GICD_ISPENDRN):
+    case VRANGE32(GICD_ICPENDR + 4, GICD_ICPENDRN):
+    case VRANGE32(GICD_ISACTIVER + 4, GICD_ISACTIVERN):
+    case VRANGE32(GICD_ICACTIVER + 4, GICD_ICACTIVERN):
     case VRANGE32(GICD_IPRIORITYR, GICD_IPRIORITYRN):
     case VRANGE32(GICD_ICFGR, GICD_ICFGRN):
     case VRANGE32(GICD_IGRPMODR, GICD_IGRPMODRN):
