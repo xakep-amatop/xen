@@ -53,6 +53,7 @@ struct virt_its {
     uint64_t cwriter;           /* consists of CWRITER and CREADR and those   */
     uint64_t creadr;            /* shadow variables cwriter and creadr. */
     struct tasklet move_tasklet;
+    struct tasklet affinity_tasklet;
     /* While move_src is set, this command owns the slot at CREADR. */
     struct vcpu *move_src, *move_dst;
     uint64_t move_cmd[4];
@@ -1605,6 +1606,34 @@ static const struct mmio_handler_ops vgic_its_mmio_handler = {
     .write = vgic_v3_its_mmio_write,
 };
 
+/* Revisit stable event bindings after a management affinity change. */
+static void cf_check its_refresh_host_affinity(void *data)
+{
+    struct virt_its *its = data;
+    struct vits_lpi *lpi;
+
+    spin_lock(&its->vcmd_lock);
+    list_for_each_entry ( lpi, &its->mapped_lpis, entry )
+    {
+        struct vcpu *v = domain_vcpu(its->d, read_atomic(&lpi->target));
+
+        if ( v )
+            gicv3_its_set_lpi_affinity(&lpi->pending, v);
+    }
+    spin_unlock(&its->vcmd_lock);
+}
+
+void arch_irq_affinity_changed(struct domain *d)
+{
+    struct virt_its *its;
+
+    if ( !gicv3_its_lpi_affinity || !d->arch.vgic.has_its || d->is_dying )
+        return;
+
+    list_for_each_entry ( its, &d->arch.vgic.vits_list, vits_list )
+        tasklet_schedule(&its->affinity_tasklet);
+}
+
 static int vgic_v3_its_init_virtual(struct domain *d, paddr_t guest_addr,
                                     paddr_t host_addr,
                                     unsigned int devid_bits,
@@ -1638,6 +1667,7 @@ static int vgic_v3_its_init_virtual(struct domain *d, paddr_t guest_addr,
     its->evid_bits = evid_bits;
     spin_lock_init(&its->vcmd_lock);
     tasklet_init(&its->move_tasklet, its_finish_move, its);
+    tasklet_init(&its->affinity_tasklet, its_refresh_host_affinity, its);
     spin_lock_init(&its->its_lock);
     INIT_LIST_HEAD(&its->mapped_lpis);
 
@@ -1727,7 +1757,10 @@ void vgic_v3_its_stop(struct domain *d)
     if ( list_head_is_null(&d->arch.vgic.vits_list) )
         return;
     list_for_each_entry ( its, &d->arch.vgic.vits_list, vits_list )
+    {
+        tasklet_kill(&its->affinity_tasklet);
         tasklet_kill(&its->move_tasklet);
+    }
 }
 
 void vgic_v3_its_free_domain(struct domain *d)

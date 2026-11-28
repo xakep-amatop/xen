@@ -92,6 +92,10 @@ int route_irq_to_guest(struct domain *d, unsigned int virq,
 int release_guest_irq(struct domain *d, unsigned int virq);
 
 void arch_move_irqs(struct vcpu *v);
+#ifdef CONFIG_HAS_ITS
+#define arch_irq_affinity_changed arch_irq_affinity_changed
+void arch_irq_affinity_changed(struct domain *d);
+#endif
 
 #define arch_evtchn_bind_pirq(d, pirq) ((void)((d) + (pirq)))
 

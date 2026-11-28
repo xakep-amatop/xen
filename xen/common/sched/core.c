@@ -1448,12 +1448,16 @@ static int vcpu_set_affinity(
 int vcpu_set_hard_affinity(struct vcpu *v, const cpumask_t *affinity)
 {
     cpumask_t *online;
+    int rc;
 
     online = VCPU2ONLINE(v);
     if ( !cpumask_intersects(online, affinity) )
         return -EINVAL;
 
-    return vcpu_set_affinity(v, affinity, v->sched_unit->cpu_hard_affinity);
+    rc = vcpu_set_affinity(v, affinity, v->sched_unit->cpu_hard_affinity);
+    if ( !rc )
+        arch_irq_affinity_changed(v->domain);
+    return rc;
 }
 
 /* Block the currently-executing domain until a pertinent event occurs. */

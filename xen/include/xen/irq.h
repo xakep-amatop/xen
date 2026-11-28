@@ -74,6 +74,10 @@ typedef const struct hw_interrupt_type hw_irq_controller;
 
 #include <asm/irq.h>
 
+#ifndef arch_irq_affinity_changed
+#define arch_irq_affinity_changed(d) ((void)0)
+#endif
+
 struct msi_desc;
 /*
  * This is the "IRQ descriptor", which contains various information
