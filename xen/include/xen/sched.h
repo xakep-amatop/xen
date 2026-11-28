@@ -1308,6 +1308,9 @@ int cpupool_move_domain(struct domain *d, struct cpupool *c);
 int cpupool_do_sysctl(struct xen_sysctl_cpupool_op *op);
 unsigned int cpupool_get_id(const struct domain *d);
 const cpumask_t *cpupool_valid_cpus(const struct cpupool *pool);
+#ifdef CONFIG_HAS_ITS
+bool vcpu_try_get_hard_affinity(const struct vcpu *v, cpumask_t *mask);
+#endif
 
 /*
  * cpupool_create_pool - Creates a cpupool

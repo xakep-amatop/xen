@@ -994,6 +994,44 @@ const cpumask_t *cpupool_valid_cpus(const struct cpupool *pool)
     return pool->cpu_valid;
 }
 
+#ifdef CONFIG_HAS_ITS
+/*
+ * Take an advisory placement snapshot for a device interrupt. Its caller
+ * may hold a vITS lock. A pool move holds cpupool_lock while pausing the
+ * domain and replacing its sched_units; never wait for it here.
+ */
+bool vcpu_try_get_hard_affinity(const struct vcpu *v, cpumask_t *mask)
+{
+    const struct sched_unit *unit;
+    spinlock_t *lock;
+    unsigned int cpu;
+    bool copied = false;
+
+    ASSERT(!local_irq_is_enabled());
+    if ( !spin_trylock(&cpupool_lock) )
+        return false;
+
+    rcu_read_lock(&sched_res_rculock);
+    unit = v->sched_unit;
+    cpu = sched_unit_master(unit);
+    lock = pcpu_schedule_trylock(cpu);
+    if ( lock )
+    {
+        if ( cpu == sched_unit_master(unit) )
+        {
+            cpumask_and(mask, unit->cpu_hard_affinity,
+                        v->domain->cpupool->cpu_valid);
+            copied = true;
+        }
+        spin_unlock(lock);
+    }
+    rcu_read_unlock(&sched_res_rculock);
+    spin_unlock(&cpupool_lock);
+
+    return copied;
+}
+#endif
+
 void cf_check dump_runq(unsigned char key)
 {
     s_time_t         now = NOW();

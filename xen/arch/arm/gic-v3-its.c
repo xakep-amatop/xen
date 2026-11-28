@@ -14,6 +14,7 @@
 #include <xen/init.h>
 #include <xen/libfdt/libfdt.h>
 #include <xen/mm.h>
+#include <xen/param.h>
 #include <xen/rbtree.h>
 #include <xen/rcupdate.h>
 #include <xen/sched.h>
@@ -25,8 +26,11 @@
 #include <asm/io.h>
 #include <asm/page.h>
 
-/* Host LPIs use the identity-mapped collection for this CPU. */
-#define HOST_LPI_CPU                    0
+/* Unbound events and the default policy use collection zero. */
+#define INITIAL_LPI_CPU                 0
+
+bool __ro_after_init gicv3_its_lpi_affinity;
+boolean_param("its-lpi-affinity", gicv3_its_lpi_affinity);
 
 #define ITS_CMD_QUEUE_SZ                SZ_1M
 
@@ -61,6 +65,10 @@ struct its_device {
         ITS_UNMAP_SYNC,
         ITS_UNMAP_WAIT,
     } unmap_stage;
+    /* A queued MOVI must complete before this device issues another move. */
+    struct vits_lpi *moving;
+    unsigned int move_cpu;
+    cpumask_t targets;                  /* All RDs which may have seen an LPI. */
     struct tasklet drain;
     struct rcu_head rcu;
     uint32_t *host_lpi_blocks;          /* Which LPIs are used on the host */
@@ -389,6 +397,16 @@ static int its_send_cmd_inv(struct host_its *its,
     return its_send_command(its, cmd);
 }
 
+static int its_send_cmd_movi(struct its_device *dev, uint32_t event,
+                             unsigned int cpu)
+{
+    uint64_t cmd[4] = {
+        GITS_CMD_MOVI | ((uint64_t)dev->host_devid << 32), event, cpu,
+    };
+
+    return its_send_command(dev->hw_its, cmd);
+}
+
 static int its_send_cmd_discard(struct its_device *dev, uint32_t event)
 {
     uint64_t cmd[4] = {
@@ -419,6 +437,7 @@ int gicv3_its_setup_collection(unsigned int cpu)
             return ret;
     }
 
+    gicv3_lpi_set_collection_ready(cpu);
     return 0;
 }
 
@@ -706,8 +725,66 @@ static void cf_check free_its_device(struct rcu_head *head)
 static void cf_check drain_device_lpis(void *data)
 {
     struct its_device *dev = data;
+    unsigned int cpu = smp_processor_id();
+    unsigned int next;
 
-    call_rcu(&dev->rcu, free_its_device);
+    cpumask_clear_cpu(cpu, &dev->targets);
+    if ( cpu != INITIAL_LPI_CPU )
+        gicv3_lpi_release_drain_cpu(cpu);
+
+    next = cpumask_first(&dev->targets);
+    if ( next < nr_cpu_ids )
+        tasklet_schedule_on_cpu(&dev->drain, next);
+    else
+        call_rcu(&dev->rcu, free_its_device);
+}
+
+static int sync_device_targets(const struct its_device *dev)
+{
+    unsigned int cpu;
+    int ret;
+
+    for_each_cpu ( cpu, &dev->targets )
+    {
+        ret = its_send_cmd_sync(dev->hw_its, cpu);
+        if ( ret )
+            return ret;
+    }
+
+    return 0;
+}
+
+/*
+ * IHI 0069H.b, 5.3.14: synchronize the old RD before a subsequent MOVI.
+ * A timeout after submission leaves the old and new collections reserved.
+ * Retry synchronization rather than issuing a second, unsequenced MOVI.
+ */
+static int finish_lpi_move(struct its_device *dev)
+{
+    struct vits_lpi *lpi = dev->moving;
+    int ret;
+
+    if ( !lpi )
+        return 0;
+
+    ret = its_send_cmd_sync(dev->hw_its, lpi->host_cpu);
+    if ( !ret )
+        ret = its_send_cmd_sync(dev->hw_its, dev->move_cpu);
+    if ( !ret )
+        ret = gicv3_its_wait_commands(dev->hw_its);
+    if ( ret )
+        return ret;
+    rmb();
+
+    if ( lpi->host_counted )
+        gicv3_lpi_release_cpu(lpi->host_cpu);
+    lpi->host_cpu = dev->move_cpu;
+    lpi->host_counted = lpi->pending.irq != INVALID_LPI;
+    if ( !lpi->host_counted )
+        gicv3_lpi_release_cpu(lpi->host_cpu);
+    dev->moving = NULL;
+
+    return 0;
 }
 
 /* Commands for this (vITS, DeviceID) are serialized by vcmd_lock. */
@@ -719,6 +796,10 @@ static int remove_mapped_guest_device(struct domain *d, struct its_device *dev)
     /* Reserve the DeviceID for retries but stop event lookup. */
     dev->eventids = 0;
     spin_unlock(&d->arch.vgic.its_devices_lock);
+
+    ret = finish_lpi_move(dev);
+    if ( ret )
+        goto failed;
 
     /*
      * IHI 0069H.b, 5.3.10: the ITT must have no valid event mappings
@@ -735,8 +816,7 @@ static int remove_mapped_guest_device(struct domain *d, struct its_device *dev)
 
     if ( dev->unmap_stage == ITS_UNMAP_DISCARD )
     {
-        /* All host events target CPU 0. Complete the DISCARDs on that RD. */
-        ret = its_send_cmd_sync(dev->hw_its, HOST_LPI_CPU);
+        ret = sync_device_targets(dev);
         if ( ret )
             goto failed;
         ret = its_send_cmd_mapd(dev->hw_its, dev->host_devid, 0, 0, false);
@@ -746,7 +826,7 @@ static int remove_mapped_guest_device(struct domain *d, struct its_device *dev)
     }
     if ( dev->unmap_stage == ITS_UNMAP_SYNC )
     {
-        ret = its_send_cmd_sync(dev->hw_its, HOST_LPI_CPU);
+        ret = sync_device_targets(dev);
         if ( ret )
             goto failed;
         dev->unmap_stage = ITS_UNMAP_WAIT;
@@ -762,12 +842,12 @@ static int remove_mapped_guest_device(struct domain *d, struct its_device *dev)
     spin_unlock(&d->arch.vgic.its_devices_lock);
 
     /*
-     * An LPI may already be executing on CPU 0. Run there after its IRQ
-     * handler has returned, then let existing software readers finish
+     * An LPI may already be executing on any previous target. Visit each
+     * after its IRQ handler returns, then let existing software readers finish
      * before recycling the IDs and freeing the pending_irq storage.
      */
     softirq_tasklet_init(&dev->drain, drain_device_lpis, dev);
-    tasklet_schedule_on_cpu(&dev->drain, HOST_LPI_CPU);
+    tasklet_schedule_on_cpu(&dev->drain, cpumask_first(&dev->targets));
     return 0;
 
 failed:
@@ -820,9 +900,10 @@ static int gicv3_its_map_host_events(struct its_device *dev, uint32_t lpi)
     {
         uint32_t event = dev->mapped_events;
 
-        /* For now we map every host LPI to host CPU 0 */
+        dev->lpis[event].device = dev;
+        /* MAPD pre-maps physical events before a guest target is known. */
         ret = its_send_cmd_mapti(its, dev->host_devid, event, lpi + i,
-                                 HOST_LPI_CPU);
+                                 INITIAL_LPI_CPU);
         if ( ret )
             return ret;
 
@@ -834,7 +915,7 @@ static int gicv3_its_map_host_events(struct its_device *dev, uint32_t lpi)
 
     /* TODO: Consider using INVALL here. Didn't work on the model, though. */
 
-    ret = its_send_cmd_sync(its, HOST_LPI_CPU);
+    ret = its_send_cmd_sync(its, INITIAL_LPI_CPU);
     if ( ret )
         return ret;
 
@@ -974,6 +1055,7 @@ retry:
     dev->itt_addr = itt_addr;
     dev->itt_order = order;
     dev->hw_its = hw_its;
+    cpumask_set_cpu(INITIAL_LPI_CPU, &dev->targets);
     dev->guest_doorbell = guest_doorbell;
     dev->guest_devid = guest_devid;
     dev->host_devid = host_devid;
@@ -986,8 +1068,8 @@ retry:
     spin_unlock(&d->arch.vgic.its_devices_lock);
 
     /*
-     * Map all host LPIs within this device already. We can't afford to queue
-     * any host ITS commands later on during the guest's runtime.
+     * Pre-map events in blocks. Their initial collection remains usable
+     * until the guest binds them and an optional physical move completes.
      */
     for ( i = 0; i < nr_events / LPI_BLOCK; i++ )
     {
@@ -1109,15 +1191,20 @@ int gicv3_remove_guest_event(struct domain *d, paddr_t vdoorbell_address,
                              uint32_t vdevid, uint32_t eventid)
 {
     uint32_t host_lpi = INVALID_LPI;
+    struct pending_irq *p;
+    struct vits_lpi *lpi;
 
-    if ( !get_event_pending_irq(d, vdoorbell_address, vdevid, eventid,
-                                &host_lpi) )
-        return -EINVAL;
-
-    if ( host_lpi == INVALID_LPI )
+    p = get_event_pending_irq(d, vdoorbell_address, vdevid, eventid, &host_lpi);
+    if ( !p || host_lpi == INVALID_LPI )
         return -EINVAL;
 
     gicv3_lpi_update_host_entry(host_lpi, d->domain_id, INVALID_LPI);
+    lpi = vits_lpi(p);
+    if ( lpi->host_counted )
+    {
+        gicv3_lpi_release_cpu(lpi->host_cpu);
+        lpi->host_counted = false;
+    }
 
     return 0;
 }
@@ -1147,6 +1234,61 @@ struct pending_irq *gicv3_assign_guest_event(struct domain *d,
     gicv3_lpi_update_host_entry(host_lpi, d->domain_id, virt_lpi);
 
     return pirq;
+}
+
+/*
+ * Called by the owning vITS command stream after committing its virtual
+ * binding. Physical placement is a hint: software injection always follows
+ * the current virtual route even when the host ITS cannot complete a move.
+ */
+void gicv3_its_set_lpi_affinity(struct pending_irq *p, const struct vcpu *v)
+{
+    struct vits_lpi *lpi = vits_lpi(p);
+    struct its_device *dev;
+    unsigned int cpu, event;
+    int ret;
+
+    if ( !gicv3_its_lpi_affinity )
+        return;
+
+    dev = lpi->device;
+    event = lpi - dev->lpis;
+    ASSERT(event < dev->eventids && p->irq != INVALID_LPI);
+    ret = finish_lpi_move(dev);
+    if ( ret )
+        goto failed;
+
+    cpu = gicv3_lpi_pick_cpu(v, lpi->host_counted ? lpi->host_cpu : nr_cpu_ids);
+    if ( cpu >= nr_cpu_ids )
+        return;
+    if ( cpu == lpi->host_cpu )
+    {
+        if ( lpi->host_counted )
+            gicv3_lpi_release_cpu(cpu);
+        lpi->host_counted = true;
+        return;
+    }
+
+    ret = its_send_cmd_movi(dev, event, cpu);
+    if ( ret )
+    {
+        gicv3_lpi_release_cpu(cpu);
+        goto failed;
+    }
+
+    /* The selector's reservation keeps the target online during submission. */
+    if ( !cpumask_test_and_set_cpu(cpu, &dev->targets) )
+        gicv3_lpi_hold_drain_cpu(cpu);
+    dev->moving = lpi;
+    dev->move_cpu = cpu;
+    ret = finish_lpi_move(dev);
+    if ( !ret )
+        return;
+
+ failed:
+    if ( printk_ratelimit() )
+        printk(XENLOG_WARNING "ITS: device %#x event %u affinity deferred (%d)\n",
+               dev->host_devid, event, ret);
 }
 
 int gicv3_its_deny_access(struct domain *d)

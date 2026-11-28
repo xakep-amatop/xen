@@ -143,6 +143,7 @@ int gicv3_its_setup_collection(unsigned int cpu);
 #ifdef CONFIG_HAS_ITS
 
 extern struct list_head host_its_list;
+extern bool gicv3_its_lpi_affinity;
 
 #ifdef CONFIG_ACPI
 unsigned long gicv3_its_make_hwdom_madt(const struct domain *d,
@@ -189,10 +190,18 @@ int gicv3_its_map_guest_device(struct domain *d,
                                paddr_t guest_doorbell, uint32_t guest_devid,
                                uint64_t nr_events, bool valid);
 
+void gicv3_lpi_set_collection_ready(unsigned int cpu);
+/* Reserve a placement. Pass nr_cpu_ids if the event has no counted route. */
+unsigned int gicv3_lpi_pick_cpu(const struct vcpu *v, unsigned int old_cpu);
+void gicv3_lpi_release_cpu(unsigned int cpu);
+void gicv3_lpi_hold_drain_cpu(unsigned int cpu);
+void gicv3_lpi_release_drain_cpu(unsigned int cpu);
+
 int gicv3_allocate_host_lpi_block(struct domain *d, uint32_t *first_lpi);
 void gicv3_free_host_lpi_block(uint32_t first_lpi);
 
 void vgic_vcpu_inject_lpi(struct domain *d, unsigned int virq);
+void gicv3_its_set_lpi_affinity(struct pending_irq *p, const struct vcpu *v);
 
 struct pending_irq *gicv3_its_get_event_pending_irq(struct domain *d,
                                                     paddr_t vdoorbell_address,

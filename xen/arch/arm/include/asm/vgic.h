@@ -108,6 +108,9 @@ struct vits_lpi
     struct list_head entry;   /* Linked on the vITS while mapped. */
     uint16_t collection;
     uint8_t target;           /* MAPC route for new requests. */
+    bool host_counted;        /* One bound event charged to host_cpu. */
+    uint16_t host_cpu;        /* Last confirmed physical collection. */
+    struct its_device *device;
 };
 
 static inline struct vits_lpi *vits_lpi(struct pending_irq *p)

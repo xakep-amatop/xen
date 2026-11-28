@@ -366,9 +366,12 @@ static int its_handle_mapc(struct virt_its *its, uint64_t *cmdptr)
     if ( rdbase >= its->d->max_vcpus )
         return -1;
 
+    /* vcmd_lock serializes the mapped event list and its collection IDs. */
+    ASSERT(spin_is_locked(&its->vcmd_lock));
     spin_lock(&its->its_lock);
 
     ret = its_set_collection(its, collid, valid ? rdbase : UNMAPPED_COLLECTION);
+    spin_unlock(&its->its_lock);
     if ( !ret )
     {
         /*
@@ -377,10 +380,17 @@ static int its_handle_mapc(struct virt_its *its, uint64_t *cmdptr)
          */
         list_for_each_entry ( lpi, &its->mapped_lpis, entry )
             if ( lpi->collection == collid )
+            {
                 write_atomic(&lpi->target, valid ? rdbase : INVALID_VCPU_ID);
-    }
+                if ( valid && gicv3_its_lpi_affinity )
+                {
+                    struct vcpu *v = domain_vcpu(its->d, rdbase);
 
-    spin_unlock(&its->its_lock);
+                    if ( v )
+                        gicv3_its_set_lpi_affinity(&lpi->pending, v);
+                }
+            }
+    }
 
     return ret;
 }
@@ -847,6 +857,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
         list_add(&vits_lpi(pirq)->entry, &its->mapped_lpis);
         its_store_itte(entry, collid, intid);
         spin_unlock(&its->its_lock);
+        gicv3_its_set_lpi_affinity(pirq, vcpu);
         goto out;
     }
 
@@ -946,6 +957,8 @@ static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
     its_unmap_table_entry(entry);
  out_unlock:
     spin_unlock(&its->its_lock);
+    if ( ret >= 0 )
+        gicv3_its_set_lpi_affinity(p, dst);
     if ( ret > 0 )
     {
         vcpu_kick(dst);

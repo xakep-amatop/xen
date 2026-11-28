@@ -422,6 +422,103 @@ int gicv3_lpi_init_rdist(void __iomem * rdist_base)
     return gicv3_lpi_set_proptable(rdist_base);
 }
 
+/*
+ * An event reservation covers the host MOVI and remains until the event is
+ * moved or unbound. Each device also holds the CPUs which may still be
+ * finishing an LPI in its interrupt handler, until its teardown drains them.
+ */
+static DEFINE_SPINLOCK(lpi_placement_lock);
+static cpumask_t lpi_collection_ready;
+static DEFINE_PER_CPU(unsigned int, lpi_events);
+static DEFINE_PER_CPU(unsigned int, lpi_drains);
+
+void gicv3_lpi_set_collection_ready(unsigned int cpu)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&lpi_placement_lock, flags);
+    cpumask_set_cpu(cpu, &lpi_collection_ready);
+    spin_unlock_irqrestore(&lpi_placement_lock, flags);
+}
+
+unsigned int gicv3_lpi_pick_cpu(const struct vcpu *v, unsigned int old_cpu)
+{
+    /* Both the scratch mask and the cursor are protected by the lock. */
+    static cpumask_t eligible;
+    static unsigned int last_cpu = NR_CPUS;
+    unsigned int best = old_cpu < nr_cpu_ids ? old_cpu : 0;
+    unsigned int first, cpu, least = UINT_MAX;
+    unsigned long flags;
+
+    spin_lock_irqsave(&lpi_placement_lock, flags);
+    if ( vcpu_try_get_hard_affinity(v, &eligible) )
+    {
+        cpumask_and(&eligible, &eligible, &lpi_collection_ready);
+        cpumask_and(&eligible, &eligible, &cpu_online_map);
+        first = last_cpu < nr_cpu_ids ? cpumask_cycle(last_cpu, &eligible)
+                                      : cpumask_first(&eligible);
+        if ( first < nr_cpu_ids )
+        {
+            cpu = first;
+            do {
+                unsigned int load = per_cpu(lpi_events, cpu);
+
+                /* Compare loads without counting the event being moved. */
+                if ( cpu == old_cpu )
+                {
+                    ASSERT(load);
+                    --load;
+                }
+
+                if ( load < least || (load == least && cpu == old_cpu) )
+                {
+                    best = cpu;
+                    least = load;
+                }
+                cpu = cpumask_cycle(cpu, &eligible);
+            } while ( cpu != first );
+        }
+    }
+
+    /* CPU0 is the boot route; a counted previous route cannot go offline. */
+    ASSERT(cpumask_test_cpu(best, &lpi_collection_ready));
+    ++per_cpu(lpi_events, best);
+    if ( old_cpu >= nr_cpu_ids )
+        last_cpu = best;
+    spin_unlock_irqrestore(&lpi_placement_lock, flags);
+    return best;
+}
+
+void gicv3_lpi_release_cpu(unsigned int cpu)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&lpi_placement_lock, flags);
+    ASSERT(per_cpu(lpi_events, cpu));
+    --per_cpu(lpi_events, cpu);
+    spin_unlock_irqrestore(&lpi_placement_lock, flags);
+}
+
+void gicv3_lpi_hold_drain_cpu(unsigned int cpu)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&lpi_placement_lock, flags);
+    ASSERT(cpumask_test_cpu(cpu, &lpi_collection_ready));
+    ++per_cpu(lpi_drains, cpu);
+    spin_unlock_irqrestore(&lpi_placement_lock, flags);
+}
+
+void gicv3_lpi_release_drain_cpu(unsigned int cpu)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&lpi_placement_lock, flags);
+    ASSERT(per_cpu(lpi_drains, cpu));
+    --per_cpu(lpi_drains, cpu);
+    spin_unlock_irqrestore(&lpi_placement_lock, flags);
+}
+
 static int cpu_callback(struct notifier_block *nfb, unsigned long action,
                         void *hcpu)
 {
@@ -430,6 +527,23 @@ static int cpu_callback(struct notifier_block *nfb, unsigned long action,
 
     switch ( action )
     {
+    case CPU_DOWN_PREPARE:
+    {
+        unsigned long flags;
+
+        spin_lock_irqsave(&lpi_placement_lock, flags);
+        if ( per_cpu(lpi_events, cpu) || per_cpu(lpi_drains, cpu) )
+            rc = -EBUSY;
+        else
+            cpumask_clear_cpu(cpu, &lpi_collection_ready);
+        spin_unlock_irqrestore(&lpi_placement_lock, flags);
+        break;
+    }
+
+    case CPU_DOWN_FAILED:
+        gicv3_lpi_set_collection_ready(cpu);
+        break;
+
     case CPU_UP_PREPARE:
         rc = gicv3_lpi_allocate_pendtable(cpu);
         if ( rc )
