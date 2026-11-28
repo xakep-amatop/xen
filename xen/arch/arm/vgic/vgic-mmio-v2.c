@@ -177,10 +177,11 @@ static void vgic_mmio_write_target(struct vcpu *vcpu,
     }
 }
 
+/* Each byte in either 16-byte SGI source register bank describes one SGI. */
 static unsigned long vgic_mmio_read_sgipend(struct vcpu *vcpu,
                                             paddr_t addr, unsigned int len)
 {
-    uint32_t intid = VGIC_ADDR_TO_INTID(addr, 8);
+    uint32_t intid = addr & (VGIC_NR_SGIS - 1);
     uint32_t val = 0;
     unsigned int i;
 
@@ -189,8 +190,11 @@ static unsigned long vgic_mmio_read_sgipend(struct vcpu *vcpu,
     for ( i = 0; i < len; i++ )
     {
         struct vgic_irq *irq = vgic_get_irq(vcpu->domain, vcpu, intid + i);
+        unsigned long flags;
 
+        spin_lock_irqsave(&irq->irq_lock, flags);
         val |= (uint32_t)irq->source << (i * 8);
+        spin_unlock_irqrestore(&irq->irq_lock, flags);
 
         vgic_put_irq(vcpu->domain, irq);
     }
@@ -202,7 +206,7 @@ static void vgic_mmio_write_sgipendc(struct vcpu *vcpu,
                                      paddr_t addr, unsigned int len,
                                      unsigned long val)
 {
-    uint32_t intid = VGIC_ADDR_TO_INTID(addr, 8);
+    uint32_t intid = addr & (VGIC_NR_SGIS - 1);
     unsigned int i;
     unsigned long flags;
 
@@ -227,7 +231,7 @@ static void vgic_mmio_write_sgipends(struct vcpu *vcpu,
                                      paddr_t addr, unsigned int len,
                                      unsigned long val)
 {
-    uint32_t intid = VGIC_ADDR_TO_INTID(addr, 8);
+    uint32_t intid = addr & (VGIC_NR_SGIS - 1);
     unsigned int i;
     unsigned long flags;
 
