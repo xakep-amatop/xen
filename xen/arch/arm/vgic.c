@@ -645,10 +645,21 @@ void arch_move_irqs(struct vcpu *v)
 }
 
 /* Called under the owner lock for a resident SPI whose enable changed. */
-static void vgic_spi_update_needed(struct vcpu *v)
+static void vgic_spi_update_needed(struct vcpu *v, bool disable)
 {
     ASSERT(spin_is_locked(&v->arch.vgic.lock));
     v->arch.vgic.spi_recheck = true;
+
+    /*
+     * A saved LR can only reach the guest through the pre-entry recheck.
+     * A live owner must have left the guest before we can report completion.
+     */
+    if ( disable && v->arch.vgic.lrs_live && !v->arch.vgic.spi_rwp &&
+         v->domain->arch.vgic.version == GIC_V3 )
+    {
+        atomic_inc(&v->domain->arch.vgic.spi_writes);
+        v->arch.vgic.spi_rwp = true;
+    }
 }
 
 void vgic_disable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
@@ -675,8 +686,8 @@ void vgic_disable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
         if ( n && !list_empty(&p->inflight) &&
              test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
         {
-            vgic_spi_update_needed(v_target);
-            kick = v_target != current && v_target->is_running;
+            vgic_spi_update_needed(v_target, true);
+            kick = v_target != current && v_target->arch.vgic.lrs_live;
         }
         desc = p->desc;
         spin_unlock_irqrestore(&v_target->arch.vgic.lock, flags);
@@ -737,7 +748,7 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
             if ( !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
                 gic_raise_guest_irq(v_target, irq, p->priority);
             else if ( n )
-                vgic_spi_update_needed(v_target);
+                vgic_spi_update_needed(v_target, false);
 
             /* A blocked owner's saved LR can itself hold the pending bit. */
             kick = n && v_target != current;

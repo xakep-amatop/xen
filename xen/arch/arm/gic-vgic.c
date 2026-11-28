@@ -284,6 +284,13 @@ void vgic_sync_from_lrs(struct vcpu *v)
         gic_update_one_lr(v, i);
 
     v->arch.vgic.spi_recheck = false;
+    v->arch.vgic.lrs_live = false;
+    if ( v->arch.vgic.spi_rwp )
+    {
+        v->arch.vgic.spi_rwp = false;
+        /* Publish the reconciled LR state before RWP can read as zero. */
+        (void)atomic_dec_return(&v->domain->arch.vgic.spi_writes);
+    }
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
 }
 
@@ -349,6 +356,8 @@ found:
     }
 
 out:
+    /* A later mask write must now notify this owner, even before ERET. */
+    v->arch.vgic.lrs_live = true;
     spin_unlock(&v->arch.vgic.lock);
 }
 

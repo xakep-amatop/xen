@@ -838,9 +838,14 @@ static int __vgic_v3_distr_common_mmio_write(const char *name, struct vcpu *v,
                                        GICD_ICENABLERnE);
         if ( rank == NULL ) goto write_ignore;
         vgic_lock_rank(v, rank, flags);
+        /* Cover the whole word while registering its affected SPI owners. */
+        if ( rank->index )
+            (void)atomic_inc_return(&v->domain->arch.vgic.spi_writes);
         tr = rank->ienable;
         vreg_reg32_clearbits(&rank->ienable, r, info);
         vgic_disable_irqs(v, (~rank->ienable) & tr, rank->index);
+        if ( rank->index )
+            (void)atomic_dec_return(&v->domain->arch.vgic.spi_writes);
         vgic_unlock_rank(v, rank, flags);
         return 1;
 
@@ -1171,11 +1176,18 @@ static int vgic_v3_distr_mmio_read(struct vcpu *v, mmio_info_t *info,
     switch ( gicd_reg )
     {
     case VREG32(GICD_CTLR):
+    {
+        uint32_t ctlr;
+
         if ( dabt.size != DABT_WORD ) goto bad_width;
         vgic_lock(v);
-        *r = vreg_reg32_extract(v->domain->arch.vgic.ctlr, info);
+        ctlr = v->domain->arch.vgic.ctlr;
+        if ( atomic_read(&v->domain->arch.vgic.spi_writes) )
+            ctlr |= GICD_CTLR_RWP;
+        *r = vreg_reg32_extract(ctlr, info);
         vgic_unlock(v);
         return 1;
+    }
 
     case VREG32(GICD_TYPER):
     {

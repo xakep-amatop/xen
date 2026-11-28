@@ -149,6 +149,8 @@ struct vgic_dist {
      */
     spinlock_t lock;
     uint32_t ctlr;
+    /* ICENABLER writes being published and live owners still to acknowledge. */
+    atomic_t spi_writes;
     int nr_spis; /* Number of SPIs */
     /*
      * Bitmap of allocated IRQs with the following index mapping:
@@ -228,6 +230,9 @@ struct vgic_cpu {
     spinlock_t lock;
     /* Recheck resident SPIs on this vCPU before returning to the guest. */
     bool spi_recheck;
+    /* Protected by lock, including the final handoff to the guest. */
+    bool lrs_live;
+    bool spi_rwp;              /* This owner holds one spi_writes reference. */
 
     /* GICv3: redistributor base and flags for this vCPU */
     paddr_t rdist_base;
