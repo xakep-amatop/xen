@@ -925,24 +925,48 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
     }
 }
 
+/*
+ * Hardware injection holds the descriptor lock before selecting an owner.
+ * The rank lock protects a new mapping. Once bound, the descriptor lock
+ * also protects the mapping against removal.
+ */
 static void vgic_clear_one_pending(struct vcpu *v, struct vgic_irq_rank *rank,
                                    unsigned int bit)
 {
     unsigned int irq = rank->index * NR_INTERRUPT_PER_RANK + bit;
     struct pending_irq *p = irq_to_pending(v, irq);
+    struct irq_desc *desc;
     struct vcpu *owner;
+    spinlock_t *lock;
     unsigned long flags;
 
-    vgic_lock_rank(v, rank, flags);
+    for ( ; ; )
+    {
+        lock = &rank->lock;
+        spin_lock_irqsave(lock, flags);
+        desc = p->desc;
+        if ( !desc )
+            break;
+
+        spin_unlock(lock);
+        lock = &desc->lock;
+        spin_lock(lock);
+        if ( read_atomic(&p->desc) == desc )
+            break;
+        spin_unlock_irqrestore(lock, flags);
+    }
+
     spin_lock(&rank->route_lock);
     owner = rank->index ? v->domain->vcpu[rank->owner[bit]] : v;
     spin_lock(&owner->arch.vgic.lock);
-    if ( !p->desc && (irq < NR_GIC_SGI ||
-         vgic_get_virq_type(v, rank->index, bit) == IRQ_TYPE_EDGE_RISING) )
+    if ( desc )
+        vgic_clear_mapped_pending(owner, p);
+    else if ( irq < NR_GIC_SGI ||
+              vgic_get_virq_type(v, rank->index, bit) == IRQ_TYPE_EDGE_RISING )
         gic_clear_pending_irq(owner, p);
     spin_unlock(&owner->arch.vgic.lock);
     spin_unlock(&rank->route_lock);
-    vgic_unlock_rank(v, rank, flags);
+    spin_unlock_irqrestore(lock, flags);
 }
 
 int vgic_clear_irqs_pending(struct vcpu *v, struct vgic_irq_rank *rank,

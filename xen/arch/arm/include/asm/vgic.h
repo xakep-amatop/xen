@@ -362,6 +362,7 @@ extern void vgic_set_irqs_pending(struct vcpu *v, uint32_t r,
 int vgic_clear_irqs_pending(struct vcpu *v, struct vgic_irq_rank *rank,
                             uint32_t mask);
 bool gic_clear_pending_irq(struct vcpu *v, struct pending_irq *p);
+void vgic_clear_mapped_pending(struct vcpu *owner, struct pending_irq *p);
 extern void register_vgic_ops(struct domain *d, const struct vgic_ops *ops);
 int vgic_v2_init(struct domain *d, unsigned int *mmio_count);
 int vgic_v3_init(struct domain *d, unsigned int *mmio_count);

@@ -594,6 +594,37 @@ void vgic_sync_to_lrs(void)
         gic_hw_ops->update_hcr_status(GICH_HCR_UIE, true);
 }
 
+/* The caller has stabilized the mapping and the LR owner. */
+void vgic_clear_mapped_pending(struct vcpu *owner, struct pending_irq *p)
+{
+    struct irq_desc *desc = p->desc;
+    bool inflight = !list_empty(&p->inflight);
+    bool deactivate;
+
+    ASSERT(spin_is_locked(&desc->lock));
+    ASSERT(spin_is_locked(&owner->arch.vgic.lock));
+
+    gic_set_pending_state(desc, false);
+    deactivate = gic_clear_pending_irq(owner, p);
+    if ( !inflight || !list_empty(&p->inflight) )
+        return;
+
+    /* Complete any routing change that was deferred until guest EOI. */
+    if ( test_and_clear_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
+    {
+        const struct vcpu *target = vgic_get_target_vcpu(owner, p->irq);
+
+        irq_set_affinity(desc, cpumask_of(target->processor));
+    }
+
+    if ( deactivate )
+        /* Retiring a pending HW LR takes the place of its guest EOI. */
+        gic_set_active_state(desc, false);
+    else
+        /* An inactive LR has already deactivated the physical interrupt. */
+        clear_bit(_IRQ_INPROGRESS, &desc->status);
+}
+
 void gic_dump_vgic_info(struct vcpu *v)
 {
     struct pending_irq *p;
