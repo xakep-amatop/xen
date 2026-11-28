@@ -451,33 +451,37 @@ unsigned int gicv3_lpi_pick_cpu(const struct vcpu *v, unsigned int old_cpu)
     unsigned long flags;
 
     spin_lock_irqsave(&lpi_placement_lock, flags);
-    if ( vcpu_try_get_hard_affinity(v, &eligible) )
+    /* Retry a missed snapshot before committing to any physical route. */
+    if ( !vcpu_try_get_hard_affinity(v, &eligible) )
     {
-        cpumask_and(&eligible, &eligible, &lpi_collection_ready);
-        cpumask_and(&eligible, &eligible, &cpu_online_map);
-        first = last_cpu < nr_cpu_ids ? cpumask_cycle(last_cpu, &eligible)
-                                      : cpumask_first(&eligible);
-        if ( first < nr_cpu_ids )
-        {
-            cpu = first;
-            do {
-                unsigned int load = per_cpu(lpi_events, cpu);
+        spin_unlock_irqrestore(&lpi_placement_lock, flags);
+        return nr_cpu_ids;
+    }
 
-                /* Compare loads without counting the event being moved. */
-                if ( cpu == old_cpu )
-                {
-                    ASSERT(load);
-                    --load;
-                }
+    cpumask_and(&eligible, &eligible, &lpi_collection_ready);
+    cpumask_and(&eligible, &eligible, &cpu_online_map);
+    first = last_cpu < nr_cpu_ids ? cpumask_cycle(last_cpu, &eligible)
+                                  : cpumask_first(&eligible);
+    if ( first < nr_cpu_ids )
+    {
+        cpu = first;
+        do {
+            unsigned int load = per_cpu(lpi_events, cpu);
 
-                if ( load < least || (load == least && cpu == old_cpu) )
-                {
-                    best = cpu;
-                    least = load;
-                }
-                cpu = cpumask_cycle(cpu, &eligible);
-            } while ( cpu != first );
-        }
+            /* Compare loads without counting the event being moved. */
+            if ( cpu == old_cpu )
+            {
+                ASSERT(load);
+                --load;
+            }
+
+            if ( load < least || (load == least && cpu == old_cpu) )
+            {
+                best = cpu;
+                least = load;
+            }
+            cpu = cpumask_cycle(cpu, &eligible);
+        } while ( cpu != first );
     }
 
     /* CPU0 is the boot route; a counted previous route cannot go offline. */
@@ -532,8 +536,9 @@ static int cpu_callback(struct notifier_block *nfb, unsigned long action,
         unsigned long flags;
 
         spin_lock_irqsave(&lpi_placement_lock, flags);
+        /* Offlining a live delivery or drain target needs an evacuation. */
         if ( per_cpu(lpi_events, cpu) || per_cpu(lpi_drains, cpu) )
-            rc = -EBUSY;
+            rc = -EOPNOTSUPP;
         else
             cpumask_clear_cpu(cpu, &lpi_collection_ready);
         spin_unlock_irqrestore(&lpi_placement_lock, flags);

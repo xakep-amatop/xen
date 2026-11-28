@@ -30,6 +30,7 @@
 #include <xen/sched.h>
 #include <xen/sizes.h>
 #include <xen/tasklet.h>
+#include <xen/timer.h>
 #include <asm/current.h>
 #include <asm/mmio.h>
 #include <asm/gic_v3_defs.h>
@@ -54,6 +55,7 @@ struct virt_its {
     uint64_t creadr;            /* shadow variables cwriter and creadr. */
     struct tasklet move_tasklet;
     struct tasklet affinity_tasklet;
+    struct timer affinity_retry;
     /* While move_src is set, this command owns the slot at CREADR. */
     struct vcpu *move_src, *move_dst;
     uint64_t move_cmd[4];
@@ -353,6 +355,14 @@ static int its_handle_int(struct virt_its *its, uint64_t *cmdptr)
     return 0;
 }
 
+/* Retry a busy scheduler snapshot outside the guest command path. */
+static void its_set_host_affinity(struct virt_its *its, struct pending_irq *p,
+                                  const struct vcpu *v)
+{
+    if ( !gicv3_its_set_lpi_affinity(p, v) )
+        set_timer(&its->affinity_retry, NOW() + MILLISECS(10));
+}
+
 static int its_handle_mapc(struct virt_its *its, uint64_t *cmdptr)
 {
     uint32_t collid = its_cmd_get_collection(cmdptr);
@@ -372,7 +382,6 @@ static int its_handle_mapc(struct virt_its *its, uint64_t *cmdptr)
     spin_lock(&its->its_lock);
 
     ret = its_set_collection(its, collid, valid ? rdbase : UNMAPPED_COLLECTION);
-    spin_unlock(&its->its_lock);
     if ( !ret )
     {
         /*
@@ -381,16 +390,18 @@ static int its_handle_mapc(struct virt_its *its, uint64_t *cmdptr)
          */
         list_for_each_entry ( lpi, &its->mapped_lpis, entry )
             if ( lpi->collection == collid )
-            {
                 write_atomic(&lpi->target, valid ? rdbase : INVALID_VCPU_ID);
-                if ( valid && gicv3_its_lpi_affinity )
-                {
-                    struct vcpu *v = domain_vcpu(its->d, rdbase);
+    }
+    spin_unlock(&its->its_lock);
 
-                    if ( v )
-                        gicv3_its_set_lpi_affinity(&lpi->pending, v);
-                }
-            }
+    if ( !ret && valid && gicv3_its_lpi_affinity )
+    {
+        const struct vcpu *v = domain_vcpu(its->d, rdbase);
+
+        if ( v )
+            list_for_each_entry ( lpi, &its->mapped_lpis, entry )
+                if ( lpi->collection == collid )
+                    its_set_host_affinity(its, &lpi->pending, v);
     }
 
     return ret;
@@ -858,7 +869,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
         list_add(&vits_lpi(pirq)->entry, &its->mapped_lpis);
         its_store_itte(entry, collid, intid);
         spin_unlock(&its->its_lock);
-        gicv3_its_set_lpi_affinity(pirq, vcpu);
+        its_set_host_affinity(its, pirq, vcpu);
         goto out;
     }
 
@@ -959,7 +970,7 @@ static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
  out_unlock:
     spin_unlock(&its->its_lock);
     if ( ret >= 0 )
-        gicv3_its_set_lpi_affinity(p, dst);
+        its_set_host_affinity(its, p, dst);
     if ( ret > 0 )
     {
         vcpu_kick(dst);
@@ -1618,9 +1629,16 @@ static void cf_check its_refresh_host_affinity(void *data)
         struct vcpu *v = domain_vcpu(its->d, read_atomic(&lpi->target));
 
         if ( v )
-            gicv3_its_set_lpi_affinity(&lpi->pending, v);
+            its_set_host_affinity(its, &lpi->pending, v);
     }
     spin_unlock(&its->vcmd_lock);
+}
+
+static void cf_check its_retry_host_affinity(void *data)
+{
+    struct virt_its *its = data;
+
+    tasklet_schedule(&its->affinity_tasklet);
 }
 
 void arch_irq_affinity_changed(struct domain *d)
@@ -1667,7 +1685,6 @@ static int vgic_v3_its_init_virtual(struct domain *d, paddr_t guest_addr,
     its->evid_bits = evid_bits;
     spin_lock_init(&its->vcmd_lock);
     tasklet_init(&its->move_tasklet, its_finish_move, its);
-    tasklet_init(&its->affinity_tasklet, its_refresh_host_affinity, its);
     spin_lock_init(&its->its_lock);
     INIT_LIST_HEAD(&its->mapped_lpis);
 
@@ -1694,6 +1711,12 @@ static int vgic_v3_its_init_virtual(struct domain *d, paddr_t guest_addr,
     }
 
     /* Register the virtual ITS to be able to clean it up later. */
+    if ( gicv3_its_lpi_affinity )
+    {
+        tasklet_init(&its->affinity_tasklet, its_refresh_host_affinity, its);
+        init_timer(&its->affinity_retry, its_retry_host_affinity, its,
+                   smp_processor_id());
+    }
     list_add_tail(&its->vits_list, &d->arch.vgic.vits_list);
 
     return 0;
@@ -1758,7 +1781,11 @@ void vgic_v3_its_stop(struct domain *d)
         return;
     list_for_each_entry ( its, &d->arch.vgic.vits_list, vits_list )
     {
-        tasklet_kill(&its->affinity_tasklet);
+        if ( gicv3_its_lpi_affinity )
+        {
+            kill_timer(&its->affinity_retry);
+            tasklet_kill(&its->affinity_tasklet);
+        }
         tasklet_kill(&its->move_tasklet);
     }
 }
@@ -1771,6 +1798,8 @@ void vgic_v3_its_free_domain(struct domain *d)
     if ( list_head_is_null(&d->arch.vgic.vits_list) )
         return;
 
+    /* Creation rollback can bypass arch_domain_teardown(). */
+    vgic_v3_its_stop(d);
     list_for_each_entry_safe( pos, temp, &d->arch.vgic.vits_list, vits_list )
     {
         list_del(&pos->vits_list);

@@ -1241,7 +1241,7 @@ struct pending_irq *gicv3_assign_guest_event(struct domain *d,
  * binding. Physical placement is a hint: software injection always follows
  * the current virtual route even when the host ITS cannot complete a move.
  */
-void gicv3_its_set_lpi_affinity(struct pending_irq *p, const struct vcpu *v)
+bool gicv3_its_set_lpi_affinity(struct pending_irq *p, const struct vcpu *v)
 {
     struct vits_lpi *lpi = vits_lpi(p);
     struct its_device *dev;
@@ -1249,7 +1249,7 @@ void gicv3_its_set_lpi_affinity(struct pending_irq *p, const struct vcpu *v)
     int ret;
 
     if ( !gicv3_its_lpi_affinity )
-        return;
+        return true;
 
     dev = lpi->device;
     event = lpi - dev->lpis;
@@ -1260,13 +1260,13 @@ void gicv3_its_set_lpi_affinity(struct pending_irq *p, const struct vcpu *v)
 
     cpu = gicv3_lpi_pick_cpu(v, lpi->host_counted ? lpi->host_cpu : nr_cpu_ids);
     if ( cpu >= nr_cpu_ids )
-        return;
+        return false;
     if ( cpu == lpi->host_cpu )
     {
         if ( lpi->host_counted )
             gicv3_lpi_release_cpu(cpu);
         lpi->host_counted = true;
-        return;
+        return true;
     }
 
     ret = its_send_cmd_movi(dev, event, cpu);
@@ -1283,12 +1283,13 @@ void gicv3_its_set_lpi_affinity(struct pending_irq *p, const struct vcpu *v)
     dev->move_cpu = cpu;
     ret = finish_lpi_move(dev);
     if ( !ret )
-        return;
+        return true;
 
  failed:
     if ( printk_ratelimit() )
         printk(XENLOG_WARNING "ITS: device %#x event %u affinity deferred (%d)\n",
                dev->host_devid, event, ret);
+    return true;
 }
 
 int gicv3_its_deny_access(struct domain *d)
