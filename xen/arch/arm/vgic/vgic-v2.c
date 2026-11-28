@@ -91,7 +91,7 @@ void vgic_v2_fold_lr_state(struct vcpu *vcpu)
          * We need some numbers to justify this: chances are that we don't
          * have many LRs in use most of the time, so we might not save much.
          */
-        gic_hw_ops->clear_lr(lr);
+        gic_hw_ops->clear_lr(vcpu, lr);
 
         intid = lr_val.virq;
         irq = vgic_get_irq(vcpu->domain, vcpu, intid);
@@ -265,7 +265,7 @@ void vgic_v2_populate_lr(struct vcpu *vcpu, struct vgic_irq *irq, int lr,
     lr_val.priority = irq->priority >> 3;
 
     irq->lr_pending = lr_val.pending;
-    gic_hw_ops->write_lr(lr, &lr_val);
+    gic_hw_ops->write_lr(vcpu, lr, &lr_val);
 }
 
 void vgic_v2_enable(struct vcpu *vcpu)

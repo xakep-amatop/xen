@@ -1267,9 +1267,18 @@ static void gicv3_update_lr(int lr, unsigned int virq, uint8_t priority,
     gicv3_ich_write_lr(lr, val);
 }
 
-static void gicv3_clear_lr(int lr)
+static void gicv3_write_lr_raw(struct vcpu *v, unsigned int lr, uint64_t value)
 {
-    gicv3_ich_write_lr(lr, 0);
+    ASSERT(v == current || (atomic_read(&v->pause_count) && !v->is_running));
+    if ( v == current )
+        gicv3_ich_write_lr(lr, value);
+    else
+        v->arch.gic.v3.lr[lr] = value;
+}
+
+static void gicv3_clear_lr(struct vcpu *v, unsigned int lr)
+{
+    gicv3_write_lr_raw(v, lr, 0);
 }
 
 static void gicv3_read_lr(const struct vcpu *v, unsigned int lr,
@@ -1308,10 +1317,11 @@ static void gicv3_read_lr(const struct vcpu *v, unsigned int lr,
     }
 }
 
-static void gicv3_write_lr(int lr, const struct gic_lr *lr_reg)
+static void gicv3_write_lr(struct vcpu *v, unsigned int lr,
+                           const struct gic_lr *lr_reg)
 {
     uint64_t lrv = 0;
-    const enum gic_version vgic_version = current->domain->arch.vgic.version;
+    const enum gic_version vgic_version = v->domain->arch.vgic.version;
 
 
     lrv = ( ((u64)(lr_reg->virq & ICH_LR_VIRTUAL_MASK)  << ICH_LR_VIRTUAL_SHIFT) |
@@ -1351,7 +1361,7 @@ static void gicv3_write_lr(int lr, const struct gic_lr *lr_reg)
     if ( vgic_version == GIC_V3 )
         lrv |= ICH_LR_GRP1;
 
-    gicv3_ich_write_lr(lr, lrv);
+    gicv3_write_lr_raw(v, lr, lrv);
 }
 
 static void gicv3_hcr_status(uint32_t flag, bool status)

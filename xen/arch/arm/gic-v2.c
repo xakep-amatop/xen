@@ -509,9 +509,18 @@ static void gicv2_update_lr(int lr, unsigned int virq, uint8_t priority,
     writel_gich(lr_reg, GICH_LR + lr * 4);
 }
 
-static void gicv2_clear_lr(int lr)
+static void gicv2_write_lr_raw(struct vcpu *v, unsigned int lr, uint32_t value)
 {
-    writel_gich(0, GICH_LR + lr * 4);
+    ASSERT(v == current || (atomic_read(&v->pause_count) && !v->is_running));
+    if ( v == current )
+        writel_gich(value, GICH_LR + lr * 4);
+    else
+        v->arch.gic.v2.lr[lr] = value;
+}
+
+static void gicv2_clear_lr(struct vcpu *v, unsigned int lr)
+{
+    gicv2_write_lr_raw(v, lr, 0);
 }
 
 static void gicv2_read_lr(const struct vcpu *v, unsigned int lr,
@@ -544,7 +553,8 @@ static void gicv2_read_lr(const struct vcpu *v, unsigned int lr,
     }
 }
 
-static void gicv2_write_lr(int lr, const struct gic_lr *lr_reg)
+static void gicv2_write_lr(struct vcpu *v, unsigned int lr,
+                           const struct gic_lr *lr_reg)
 {
     uint32_t lrv = 0;
 
@@ -575,7 +585,7 @@ static void gicv2_write_lr(int lr, const struct gic_lr *lr_reg)
         lrv |= (uint32_t)lr_reg->virt.source << GICH_V2_LR_CPUID_SHIFT;
     }
 
-    writel_gich(lrv, GICH_LR + lr * 4);
+    gicv2_write_lr_raw(v, lr, lrv);
 }
 
 static void gicv2_hcr_status(uint32_t flag, bool status)

@@ -428,13 +428,11 @@ struct gic_hw_operations {
                       unsigned int hw_irq, unsigned int state);
     /* Update HCR status register */
     void (*update_hcr_status)(uint32_t flag, bool set);
-    /* Clear LR register */
-    void (*clear_lr)(int lr);
-    /* Read LR register and populate gic_lr structure */
-    /* The caller must synchronously pause a non-current vCPU before reading. */
+    /* LR access to a non-current vCPU requires a synchronous pause. */
+    void (*clear_lr)(struct vcpu *v, unsigned int lr);
     void (*read_lr)(const struct vcpu *v, unsigned int lr, struct gic_lr *lr_reg);
     /* Write LR register from gic_lr structure */
-    void (*write_lr)(int lr, const struct gic_lr *lr_reg);
+    void (*write_lr)(struct vcpu *v, unsigned int lr, const struct gic_lr *lr_reg);
     /* Read VMCR priority */
     unsigned int (*read_vmcr_priority)(void);
     /* Read APRn register */

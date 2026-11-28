@@ -66,7 +66,7 @@ static inline void gic_set_lr(struct vcpu *v, int lr, struct pending_irq *p)
         }
         if ( gic_hw_version() == GIC_V2 )
             val.priority = GIC_PRI_TO_GUEST(val.priority);
-        gic_hw_ops->write_lr(lr, &val);
+        gic_hw_ops->write_lr(v, lr, &val);
     }
     else
         gic_hw_ops->update_lr(lr, p->irq, p->priority,
@@ -207,7 +207,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         if ( v->domain->arch.vgic.version == GIC_V3 ||
              !test_bit(i, &this_cpu(lr_mask)) )
         {
-            gic_hw_ops->clear_lr(i);
+            gic_hw_ops->clear_lr(v, i);
             clear_bit(i, &this_cpu(lr_mask));
             return;
         }
@@ -227,7 +227,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
     {
         ASSERT(is_lpi(irq));
 
-        gic_hw_ops->clear_lr(i);
+        gic_hw_ops->clear_lr(v, i);
         clear_bit(i, &this_cpu(lr_mask));
 
         return;
@@ -243,7 +243,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         if ( !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) || p->lr != i )
         {
             /* The vCPU was reset before its old LR mask was saved. */
-            gic_hw_ops->clear_lr(i);
+            gic_hw_ops->clear_lr(v, i);
             clear_bit(i, &this_cpu(lr_mask));
             return;
         }
@@ -254,7 +254,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
             set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
             lr_val.pending = false;
             lr_val.virt.eoi = false;
-            gic_hw_ops->write_lr(i, &lr_val);
+            gic_hw_ops->write_lr(v, i, &lr_val);
         }
         if ( lr_val.active || lr_val.pending )
         {
@@ -272,7 +272,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
             if ( lr_val.virt.eoi != eoi )
             {
                 lr_val.virt.eoi = eoi;
-                gic_hw_ops->write_lr(i, &lr_val);
+                gic_hw_ops->write_lr(v, i, &lr_val);
             }
             return;
         }
@@ -284,7 +284,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
         if ( !lr_val.active )
         {
-            gic_hw_ops->clear_lr(i);
+            gic_hw_ops->clear_lr(v, i);
             clear_bit(i, &this_cpu(lr_mask));
             clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
             clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
@@ -296,7 +296,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         }
 
         lr_val.pending = false;
-        gic_hw_ops->write_lr(i, &lr_val);
+        gic_hw_ops->write_lr(v, i, &lr_val);
     }
 
     if ( lr_val.active )
@@ -308,7 +308,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
             if ( p->desc == NULL )
             {
                 lr_val.pending = true;
-                gic_hw_ops->write_lr(i, &lr_val);
+                gic_hw_ops->write_lr(v, i, &lr_val);
             }
             else
                 gdprintk(XENLOG_WARNING, "unable to inject hw irq=%d into %pv: already active in LR%d\n",
@@ -329,7 +329,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         bool queued = test_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
 
         if ( IS_ENABLED(CONFIG_DEBUG) || (!lr_val.hw_status && lr_val.virt.eoi) )
-            gic_hw_ops->clear_lr(i);
+            gic_hw_ops->clear_lr(v, i);
         clear_bit(i, &this_cpu(lr_mask));
 
         clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
@@ -507,12 +507,12 @@ void gic_clear_edge_pending(struct vcpu *v, struct pending_irq *p)
             if ( val.pending )
             {
                 val.pending = false;
-                gic_hw_ops->write_lr(lr, &val);
+                gic_hw_ops->write_lr(v, lr, &val);
             }
             return;
         }
 
-        gic_hw_ops->clear_lr(lr);
+        gic_hw_ops->clear_lr(v, lr);
         clear_bit(lr, &this_cpu(lr_mask));
         clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
         clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
