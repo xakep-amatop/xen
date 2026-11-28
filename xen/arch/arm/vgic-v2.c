@@ -155,6 +155,27 @@ static void vgic_store_itargetsr(struct domain *d, struct vgic_irq_rank *rank,
     }
 }
 
+static uint32_t vgic_v2_read_private_active(struct vcpu *v)
+{
+    unsigned long flags;
+    uint32_t active = 0;
+
+    /* Bank zero belongs to the vCPU which trapped on this read. */
+    ASSERT(v == current);
+    spin_lock_irqsave(&v->arch.vgic.lock, flags);
+    for_each_set_bit ( i, this_cpu(lr_mask) )
+    {
+        struct gic_lr lr;
+
+        gic_hw_ops->read_lr(i, &lr);
+        if ( lr.active && lr.virq < NR_LOCAL_IRQS )
+            active |= BIT(lr.virq, U);
+    }
+    spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
+
+    return active;
+}
+
 static int vgic_v2_distr_mmio_read(struct vcpu *v, mmio_info_t *info,
                                    register_t *r, void *priv)
 {
@@ -239,10 +260,13 @@ static int vgic_v2_distr_mmio_read(struct vcpu *v, mmio_info_t *info,
     case VRANGE32(GICD_ICPENDR, GICD_ICPENDRN):
         goto read_as_zero;
 
-    /* Read the active status of an IRQ via GICD is not supported */
     case VRANGE32(GICD_ISACTIVER, GICD_ISACTIVERN):
     case VRANGE32(GICD_ICACTIVER, GICD_ICACTIVERN):
-        goto read_as_zero;
+        if ( dabt.size != DABT_WORD ||
+             (gicd_reg != GICD_ISACTIVER && gicd_reg != GICD_ICACTIVER) )
+            goto read_as_zero;
+        *r = vgic_v2_read_private_active(v);
+        return 1;
 
     case VRANGE32(GICD_IPRIORITYR, GICD_IPRIORITYRN):
     {
