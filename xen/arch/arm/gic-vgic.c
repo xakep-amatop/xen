@@ -46,7 +46,7 @@ static inline void gic_set_lr(struct vcpu *v, int lr, struct pending_irq *p)
     ASSERT(!local_irq_is_enabled());
 
     /* A new occupant supersedes any outstanding sync for this slot. */
-    v->arch.vgic.sgi_sync &= ~BIT(lr, ULL);
+    v->arch.vgic.lr_sync &= ~BIT(lr, ULL);
     clear_bit(GIC_IRQ_GUEST_PRISTINE_LPI, &p->status);
     clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
 
@@ -175,7 +175,8 @@ void gic_raise_guest_irq(struct vcpu *v, unsigned int virtual_irq,
         /* An unmapped LPI does not need to be raised. */
         return;
 
-    if ( v == current && list_empty(&v->arch.vgic.lr_pending) )
+    if ( v == current && read_atomic(&v->domain->arch.vgic.enabled) &&
+         list_empty(&v->arch.vgic.lr_pending) )
     {
         i = gic_find_unused_lr(v, p, 0);
 
@@ -194,17 +195,20 @@ static void gic_update_one_lr(struct vcpu *v, int i)
     struct pending_irq *p;
     int irq;
     struct gic_lr lr_val;
+    bool group_enabled, irq_enabled;
 
     ASSERT(spin_is_locked(&v->arch.vgic.lock));
     ASSERT(!local_irq_is_enabled());
 
-    if ( v->arch.vgic.sgi_sync & BIT(i, ULL) )
+    if ( v->arch.vgic.lr_sync & BIT(i, ULL) )
     {
-        v->arch.vgic.sgi_sync &= ~BIT(i, ULL);
-        if ( !test_bit(i, &this_cpu(lr_mask)) )
+        v->arch.vgic.lr_sync &= ~BIT(i, ULL);
+        /* GICv3 marks only slots discarded by CPU_ON. */
+        if ( v->domain->arch.vgic.version == GIC_V3 ||
+             !test_bit(i, &this_cpu(lr_mask)) )
         {
-            /* CPU_ON discarded this slot while the LRs were saved. */
             gic_hw_ops->clear_lr(i);
+            clear_bit(i, &this_cpu(lr_mask));
             return;
         }
     }
@@ -229,10 +233,12 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         return;
     }
 
+    group_enabled = read_atomic(&v->domain->arch.vgic.enabled);
+    irq_enabled = test_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
     if ( is_v2_sgi(v, irq) )
     {
         uint8_t *sources = &v->arch.vgic.sgi_sources[irq];
-        bool enabled = test_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
+        bool enabled = group_enabled && irq_enabled;
 
         if ( !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) || p->lr != i )
         {
@@ -272,8 +278,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         }
     }
 
-    if ( lr_val.pending && !test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
-         !is_lpi(irq) )
+    if ( lr_val.pending && (!group_enabled || (!irq_enabled && !is_lpi(irq))) )
     {
         /* Park pending in software. An active instance still needs its LR. */
         set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
@@ -285,6 +290,8 @@ static void gic_update_one_lr(struct vcpu *v, int i)
             clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
             p->lr = GIC_INVALID_LR;
             /* A mapped SPI remains physically active until guest EOI. */
+            if ( irq_enabled )
+                gic_add_to_lr_pending(v, p);
             return;
         }
 
@@ -295,7 +302,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
     if ( lr_val.active )
     {
         set_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
-        if ( test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
+        if ( group_enabled && irq_enabled &&
              test_and_clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status) )
         {
             if ( p->desc == NULL )
@@ -320,7 +327,6 @@ static void gic_update_one_lr(struct vcpu *v, int i)
     else
     {
         bool queued = test_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
-        bool enabled = test_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
 
         if ( IS_ENABLED(CONFIG_DEBUG) || (!lr_val.hw_status && lr_val.virt.eoi) )
             gic_hw_ops->clear_lr(i);
@@ -331,10 +337,17 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         p->lr = GIC_INVALID_LR;
 
         /* A new instance can arrive after guest EOI but before this fold. */
-        if ( queued && !enabled && !is_lpi(irq) )
+        if ( queued && !group_enabled )
+        {
+            if ( irq_enabled )
+                gic_add_to_lr_pending(v, p);
+            return;
+        }
+        if ( queued && !irq_enabled && !is_lpi(irq) )
             return;
 
-        if ( queued && enabled && !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
+        if ( queued && irq_enabled &&
+             !test_bit(GIC_IRQ_GUEST_MIGRATING, &p->status) )
             gic_raise_guest_irq(v, irq, p->priority);
         else if ( !is_v2_sgi(v, irq) || !v->arch.vgic.sgi_sources[irq] )
         {
@@ -378,11 +391,11 @@ void vgic_sync_from_lrs(struct vcpu *v)
     v->arch.vgic.lr_recheck = false;
     v->arch.vgic.lrs_live = false;
     v->arch.vgic.rdist_rwp = false;
-    if ( v->arch.vgic.spi_rwp )
+    if ( v->arch.vgic.dist_rwp )
     {
-        v->arch.vgic.spi_rwp = false;
+        v->arch.vgic.dist_rwp = false;
         /* Publish the reconciled LR state before RWP can read as zero. */
-        (void)atomic_dec_return(&v->domain->arch.vgic.spi_writes);
+        (void)atomic_dec_return(&v->domain->arch.vgic.dist_writes);
     }
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
 }
@@ -407,11 +420,12 @@ static void gic_restore_pending_irqs(struct vcpu *v)
         v->arch.vgic.lr_recheck = false;
     }
 
-    /* A sender may have arrived while this vCPU's LRs were saved. */
-    for_each_set_bit ( slot, v->arch.vgic.sgi_sync )
+    /* Fold deferred SGI senders and clear slots discarded by CPU_ON. */
+    for_each_set_bit ( slot, v->arch.vgic.lr_sync )
         gic_update_one_lr(v, slot);
 
-    if ( list_empty(&v->arch.vgic.lr_pending) )
+    if ( !read_atomic(&v->domain->arch.vgic.enabled) ||
+         list_empty(&v->arch.vgic.lr_pending) )
         goto out;
 
     inflight_r = &v->arch.vgic.inflight_irqs;
@@ -488,6 +502,9 @@ int vgic_vcpu_pending_irq(struct vcpu *v)
     /* We rely on reading the VMCR, which is only accessible locally. */
     ASSERT(v == current);
 
+    if ( !read_atomic(&v->domain->arch.vgic.enabled) )
+        return 0;
+
     mask_priority = gic_hw_ops->read_vmcr_priority();
     active_priority = find_first_bit(&apr, 32);
 
@@ -522,7 +539,8 @@ void vgic_sync_to_lrs(void)
 
     gic_restore_pending_irqs(current);
 
-    if ( !list_empty(&current->arch.vgic.lr_pending) && lr_all_full() )
+    if ( read_atomic(&current->domain->arch.vgic.enabled) &&
+         !list_empty(&current->arch.vgic.lr_pending) && lr_all_full() )
         gic_hw_ops->update_hcr_status(GICH_HCR_UIE, true);
 }
 

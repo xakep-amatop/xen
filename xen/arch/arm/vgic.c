@@ -289,7 +289,7 @@ int domain_vgic_init(struct domain *d, unsigned int nr_spis)
     int i;
     int ret;
 
-    d->arch.vgic.ctlr = 0;
+    d->arch.vgic.enabled = false;
 
     /*
      * The vGIC relies on having a pending_irq available for every IRQ
@@ -783,7 +783,7 @@ void arch_move_irqs(struct vcpu *v)
     }
 }
 
-/* Called under the owner lock when disabling a resident interrupt. */
+/* Called under the LR owner lock for an individual or group disable. */
 static void vgic_disable_lr(struct vcpu *v, bool private)
 {
     ASSERT(spin_is_locked(&v->arch.vgic.lock));
@@ -798,10 +798,10 @@ static void vgic_disable_lr(struct vcpu *v, bool private)
 
     if ( private )
         v->arch.vgic.rdist_rwp = true;
-    else if ( !v->arch.vgic.spi_rwp )
+    else if ( !v->arch.vgic.dist_rwp )
     {
-        atomic_inc(&v->domain->arch.vgic.spi_writes);
-        v->arch.vgic.spi_rwp = true;
+        atomic_inc(&v->domain->arch.vgic.dist_writes);
+        v->arch.vgic.dist_rwp = true;
     }
 }
 
@@ -1071,7 +1071,7 @@ void vgic_clear_pending_irqs(struct vcpu *v)
         {
             p = &v->arch.vgic.pending_irqs[irq];
             if ( test_and_clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
-                v->arch.vgic.sgi_sync |= BIT(p->lr, ULL);
+                v->arch.vgic.lr_sync |= BIT(p->lr, ULL);
             clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
             clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
             p->lr = GIC_INVALID_LR;
@@ -1098,8 +1098,24 @@ void vgic_clear_pending_irqs(struct vcpu *v)
             if ( p->desc )
                 continue;
         }
+        else
+        {
+            clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
+            clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
+            clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+            p->lr = GIC_INVALID_LR;
+        }
         list_del_init(&p->inflight);
         gic_remove_from_lr_pending(v, p);
+    }
+    if ( v->domain->arch.vgic.version == GIC_V3 )
+    {
+        /*
+         * The GIC restores every raw LR. An LPI may already have been
+         * unmapped and have no inflight entry. Discard every unretained
+         * slot on the owner, even if CPU_OFF has yet to save its LR mask.
+         */
+        v->arch.vgic.lr_sync = GENMASK_ULL(gic_get_nr_lrs() - 1, 0) & ~lr_mask;
     }
     v->arch.lr_mask = lr_mask;
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
@@ -1112,6 +1128,51 @@ void vgic_remove_irq_from_queues(struct vcpu *v, struct pending_irq *p)
     clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
     list_del_init(&p->inflight);
     gic_remove_from_lr_pending(v, p);
+}
+
+void vgic_set_dist_enabled(struct vcpu *v, bool enabled)
+{
+    struct domain *d = v->domain;
+    struct vcpu *target;
+    bool track_write = !enabled && d->arch.vgic.version == GIC_V3;
+
+    vgic_lock(v);
+    if ( d->arch.vgic.enabled == enabled )
+    {
+        vgic_unlock(v);
+        return;
+    }
+    /* Hold RWP from publication until every live owner has been registered. */
+    if ( track_write )
+        (void)atomic_inc_return(&d->arch.vgic.dist_writes);
+    write_atomic(&d->arch.vgic.enabled, enabled);
+    vgic_unlock(v);
+
+    for_each_vcpu ( d, target )
+    {
+        unsigned long flags;
+        bool kick;
+
+        spin_lock_irqsave(&target->arch.vgic.lock, flags);
+        if ( enabled )
+        {
+            /* Refill parked LRs before guest entry, including after a wake. */
+            target->arch.vgic.lr_recheck = true;
+            kick = !list_empty(&target->arch.vgic.inflight_irqs);
+        }
+        else
+        {
+            vgic_disable_lr(target, false);
+            kick = target->arch.vgic.lrs_live;
+        }
+        spin_unlock_irqrestore(&target->arch.vgic.lock, flags);
+
+        if ( kick && target != current )
+            vcpu_kick(target);
+    }
+
+    if ( track_write )
+        (void)atomic_dec_return(&d->arch.vgic.dist_writes);
 }
 
 static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
@@ -1162,7 +1223,7 @@ static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
         ASSERT(source < 8);
         v->arch.vgic.sgi_sources[virq] |= BIT(source, U);
         if ( test_bit(GIC_IRQ_GUEST_VISIBLE, &n->status) )
-            v->arch.vgic.sgi_sync |= BIT(n->lr, ULL);
+            v->arch.vgic.lr_sync |= BIT(n->lr, ULL);
     }
     set_bit(GIC_IRQ_GUEST_QUEUED, &n->status);
 
@@ -1177,8 +1238,9 @@ static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
 out:
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
 
-    /* we have a new higher priority irq, inject it into the guest */
-    vcpu_kick(v);
+    /* Event channel upcalls must also wake a guest in SCHEDOP_block. */
+    if ( virq == d->arch.evtchn_irq || read_atomic(&d->arch.vgic.enabled) )
+        vcpu_kick(v);
 
     return;
 }
@@ -1192,6 +1254,10 @@ void vgic_inject_irq(struct domain *d, struct vcpu *v, unsigned int virq,
 bool vgic_evtchn_irq_pending(struct vcpu *v)
 {
     struct pending_irq *p;
+
+    /* The caller has already checked evtchn_upcall_pending. */
+    if ( !read_atomic(&v->domain->arch.vgic.enabled) )
+        return true;
 
     p = irq_to_pending(v, v->domain->arch.evtchn_irq);
     /* Does not work for LPIs. */

@@ -173,9 +173,8 @@ static int vgic_v2_distr_mmio_read(struct vcpu *v, mmio_info_t *info,
     {
     case VREG32(GICD_CTLR):
         if ( dabt.size != DABT_WORD ) goto bad_width;
-        vgic_lock(v);
-        *r = vreg_reg32_extract(v->domain->arch.vgic.ctlr, info);
-        vgic_unlock(v);
+        *r = vreg_reg32_extract(read_atomic(&v->domain->arch.vgic.enabled)
+                                ? GICD_CTL_ENABLE : 0, info);
         return 1;
 
     case VREG32(GICD_TYPER):
@@ -419,10 +418,7 @@ static int vgic_v2_distr_mmio_write(struct vcpu *v, mmio_info_t *info,
     case VREG32(GICD_CTLR):
         if ( dabt.size != DABT_WORD ) goto bad_width;
         /* Ignore all but the enable bit */
-        vgic_lock(v);
-        vreg_reg32_update(&v->domain->arch.vgic.ctlr, r, info);
-        v->domain->arch.vgic.ctlr &= GICD_CTL_ENABLE;
-        vgic_unlock(v);
+        vgic_set_dist_enabled(v, !!(r & GICD_CTL_ENABLE));
 
         return 1;
 

@@ -148,9 +148,10 @@ struct vgic_dist {
      * rank order.
      */
     spinlock_t lock;
-    uint32_t ctlr;
-    /* ICENABLER writes being published and live owners still to acknowledge. */
-    atomic_t spi_writes;
+    /* The guest has one interrupt group. LR and wakeup paths sample this. */
+    bool enabled;
+    /* Distributor disables being published or awaiting an LR owner. */
+    atomic_t dist_writes;
     int nr_spis; /* Number of SPIs */
     /*
      * Bitmap of allocated IRQs with the following index mapping:
@@ -214,8 +215,8 @@ struct vgic_cpu {
 
     /* GICv2 SGI senders waiting outside the LRs, protected by lock. */
     uint8_t sgi_sources[NR_GIC_SGI];
-    /* LR slots to reconcile before this vCPU re-enters the guest. */
-    uint64_t sgi_sync;
+    /* Slots with GICv2 SGI updates or a deferred CPU_ON discard. */
+    uint64_t lr_sync;
 
     /* This list is ordered by IRQ priority and it is used to keep
      * track of the IRQs that the VGIC injected into the guest.
@@ -237,7 +238,7 @@ struct vgic_cpu {
     bool lr_recheck;
     /* Protected by lock, including the final handoff to the guest. */
     bool lrs_live;
-    bool spi_rwp;              /* This owner holds one spi_writes reference. */
+    bool dist_rwp;              /* This owner holds one dist_writes reference. */
 
     /* This redistributor has a pending private IRQ disable. */
     bool rdist_rwp;
@@ -336,6 +337,7 @@ static inline paddr_t vgic_dist_base(const struct vgic_dist *vgic)
 
 
 extern struct vcpu *vgic_get_target_vcpu(struct vcpu *v, unsigned int virq);
+void vgic_set_dist_enabled(struct vcpu *v, bool enabled);
 extern void vgic_remove_irq_from_queues(struct vcpu *v, struct pending_irq *p);
 extern void gic_remove_from_lr_pending(struct vcpu *v, struct pending_irq *p);
 void gic_sync_banked_irq(struct vcpu *v, struct pending_irq *p);

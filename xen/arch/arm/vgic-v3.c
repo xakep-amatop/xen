@@ -843,12 +843,12 @@ static int __vgic_v3_distr_common_mmio_write(const char *name, struct vcpu *v,
         vgic_lock_rank(v, rank, flags);
         /* Cover the whole word while registering its affected SPI owners. */
         if ( rank->index )
-            (void)atomic_inc_return(&v->domain->arch.vgic.spi_writes);
+            (void)atomic_inc_return(&v->domain->arch.vgic.dist_writes);
         tr = rank->ienable;
         vreg_reg32_clearbits(&rank->ienable, r, info);
         vgic_disable_irqs(v, (~rank->ienable) & tr, rank->index);
         if ( rank->index )
-            (void)atomic_dec_return(&v->domain->arch.vgic.spi_writes);
+            (void)atomic_dec_return(&v->domain->arch.vgic.dist_writes);
         vgic_unlock_rank(v, rank, flags);
         return 1;
 
@@ -1181,8 +1181,10 @@ static int vgic_v3_distr_mmio_read(struct vcpu *v, mmio_info_t *info,
 
         if ( dabt.size != DABT_WORD ) goto bad_width;
         vgic_lock(v);
-        ctlr = v->domain->arch.vgic.ctlr;
-        if ( atomic_read(&v->domain->arch.vgic.spi_writes) )
+        ctlr = VGICD_CTLR_DEFAULT;
+        if ( v->domain->arch.vgic.enabled )
+            ctlr |= GICD_CTLR_ENABLE_G1A;
+        if ( atomic_read(&v->domain->arch.vgic.dist_writes) )
             ctlr |= GICD_CTLR_RWP;
         *r = vreg_reg32_extract(ctlr, info);
         vgic_unlock(v);
@@ -1417,24 +1419,11 @@ static int vgic_v3_distr_mmio_write(struct vcpu *v, mmio_info_t *info,
     switch ( gicd_reg )
     {
     case VREG32(GICD_CTLR):
-    {
-        uint32_t ctlr = 0;
-
         if ( dabt.size != DABT_WORD ) goto bad_width;
-
-        vgic_lock(v);
-
-        vreg_reg32_update(&ctlr, r, info);
-
         /* Only EnableGrp1A can be changed */
-        if ( ctlr & GICD_CTLR_ENABLE_G1A )
-            v->domain->arch.vgic.ctlr |= GICD_CTLR_ENABLE_G1A;
-        else
-            v->domain->arch.vgic.ctlr &= ~GICD_CTLR_ENABLE_G1A;
-        vgic_unlock(v);
+        vgic_set_dist_enabled(v, !!(r & GICD_CTLR_ENABLE_G1A));
 
         return 1;
-    }
 
     case VREG32(GICD_TYPER):
         /* RO -- write ignored */
@@ -1889,8 +1878,6 @@ static int vgic_v3_domain_init(struct domain *d)
         register_mmio_handler(d, &vgic_rdistr_mmio_handler,
                               region->base, region->size, region);
     }
-
-    d->arch.vgic.ctlr = VGICD_CTLR_DEFAULT;
 
     return 0;
 }
