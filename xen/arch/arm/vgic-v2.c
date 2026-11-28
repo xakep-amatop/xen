@@ -470,7 +470,7 @@ static int vgic_v2_distr_mmio_write(struct vcpu *v, mmio_info_t *info,
         /* SGI pending state is controlled per source on GICv2. */
         if ( !rank->index )
             r &= GENMASK(31, NR_GIC_SGI);
-        vgic_set_irqs_pending(v, r, rank->index);
+        vgic_set_irqs_pending(v, rank, r);
 
         return 1;
 

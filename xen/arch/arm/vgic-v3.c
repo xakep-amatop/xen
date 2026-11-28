@@ -859,7 +859,7 @@ static int __vgic_v3_distr_common_mmio_write(const char *name, struct vcpu *v,
                                        GICD_ISPENDRnE);
         if ( rank == NULL ) goto write_ignore;
 
-        vgic_set_irqs_pending(v, r, rank->index);
+        vgic_set_irqs_pending(v, rank, r);
 
         return 1;
 

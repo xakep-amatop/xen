@@ -362,8 +362,8 @@ extern struct vgic_irq_rank *vgic_ext_rank_offset(struct vcpu *v,
 extern struct vgic_irq_rank *vgic_rank_irq(struct vcpu *v, unsigned int irq);
 extern void vgic_disable_irqs(struct vcpu *v, uint32_t r, unsigned int n);
 extern void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n);
-extern void vgic_set_irqs_pending(struct vcpu *v, uint32_t r,
-                                  unsigned int rank);
+void vgic_set_irqs_pending(struct vcpu *v, struct vgic_irq_rank *rank,
+                           uint32_t mask);
 int vgic_clear_irqs_pending(struct vcpu *v, struct vgic_irq_rank *rank,
                             uint32_t mask);
 bool gic_clear_pending_irq(struct vcpu *v, struct pending_irq *p);

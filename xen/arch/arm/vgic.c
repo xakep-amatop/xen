@@ -1036,36 +1036,41 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
  * The rank lock protects a new mapping. Once bound, the descriptor lock
  * also protects the mapping against removal.
  */
+static spinlock_t *vgic_lock_irq_mapping(struct vgic_irq_rank *rank,
+                                         struct pending_irq *p,
+                                         unsigned long *flags)
+{
+    for ( ; ; )
+    {
+        struct irq_desc *desc;
+
+        spin_lock_irqsave(&rank->lock, *flags);
+        desc = p->desc;
+        if ( !desc )
+            return &rank->lock;
+
+        spin_unlock(&rank->lock);
+        spin_lock(&desc->lock);
+        if ( read_atomic(&p->desc) == desc )
+            return &desc->lock;
+        spin_unlock_irqrestore(&desc->lock, *flags);
+    }
+}
+
 static void vgic_clear_one_pending(struct vcpu *v, struct vgic_irq_rank *rank,
                                    unsigned int bit)
 {
     unsigned int irq = rank->index * NR_INTERRUPT_PER_RANK + bit;
     struct pending_irq *p = irq_to_pending(v, irq);
-    struct irq_desc *desc;
     struct vcpu *owner;
     spinlock_t *lock;
     unsigned long flags;
 
-    for ( ; ; )
-    {
-        lock = &rank->lock;
-        spin_lock_irqsave(lock, flags);
-        desc = p->desc;
-        if ( !desc )
-            break;
-
-        spin_unlock(lock);
-        lock = &desc->lock;
-        spin_lock(lock);
-        if ( read_atomic(&p->desc) == desc )
-            break;
-        spin_unlock_irqrestore(lock, flags);
-    }
-
+    lock = vgic_lock_irq_mapping(rank, p, &flags);
     spin_lock(&rank->route_lock);
     owner = rank->index ? v->domain->vcpu[rank->owner[bit]] : v;
     spin_lock(&owner->arch.vgic.lock);
-    if ( desc )
+    if ( p->desc )
         vgic_clear_mapped_pending(owner, p);
     else if ( !list_empty(&p->inflight) && irq >= NR_GIC_SGI &&
               vgic_get_virq_type(v, rank->index, bit) == IRQ_TYPE_LEVEL_HIGH &&
@@ -1113,48 +1118,22 @@ static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
                                  unsigned int virq, bool level,
                                  unsigned int source, bool device);
 
-void vgic_set_irqs_pending(struct vcpu *v, uint32_t r, unsigned int rank)
+void vgic_set_irqs_pending(struct vcpu *v, struct vgic_irq_rank *rank,
+                           uint32_t mask)
 {
-    /* The first rank is always per-vCPU */
-    bool private = rank == 0;
-
-    /* LPIs will never be set pending via this function */
-    ASSERT(!is_lpi(32 * rank + 31));
-
-    for_each_set_bit ( i, r )
+    for_each_set_bit ( bit, mask )
     {
-        unsigned int irq = i + 32 * rank;
+        unsigned int irq = rank->index * NR_INTERRUPT_PER_RANK + bit;
+        struct pending_irq *p = irq_to_pending(v, irq);
+        spinlock_t *lock;
+        unsigned long flags;
 
-        if ( !private )
-        {
-            struct pending_irq *p = spi_to_pending(v->domain, irq);
-
-            /*
-             * When the domain sets the pending state for a HW interrupt on
-             * the virtual distributor, we set the pending state on the
-             * physical distributor.
-             *
-             * XXX: Investigate whether we would be able to set the
-             * physical interrupt active and save an interruption. (This
-             * is what the new vGIC does).
-             */
-            if ( p->desc != NULL )
-            {
-                unsigned long flags;
-
-                spin_lock_irqsave(&p->desc->lock, flags);
-                gic_set_pending_state(p->desc, true);
-                spin_unlock_irqrestore(&p->desc->lock, flags);
-                continue;
-            }
-        }
-
-        /*
-         * If the interrupt is per-vCPU, then we want to inject the vIRQ
-         * to v, otherwise we should let the function figuring out the
-         * correct vCPU.
-         */
-        vgic_inject_irq_from(v->domain, private ? v : NULL, irq, true, 0, false);
+        lock = vgic_lock_irq_mapping(rank, p, &flags);
+        if ( p->desc )
+            gic_set_pending_state(p->desc, true);
+        else
+            vgic_inject_irq_from(v->domain, v, irq, true, 0, false);
+        spin_unlock_irqrestore(lock, flags);
     }
 }
 
