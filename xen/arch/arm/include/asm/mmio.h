@@ -57,7 +57,7 @@ enum io_state
     IO_RETRY,       /* Retry the emulation for some reason */
 };
 
-/* A read handler may return -ERESTART before committing the access. */
+/* A handler may return -ERESTART before committing any part of the access. */
 typedef int (*mmio_read_t)(struct vcpu *v, mmio_info_t *info,
                            register_t *r, void *priv);
 typedef int (*mmio_write_t)(struct vcpu *v, mmio_info_t *info,

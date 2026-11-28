@@ -86,6 +86,8 @@ static enum io_state handle_write(const struct mmio_handler *handler,
 
     ret = handler->ops->write(v, info, get_user_reg(regs, dabt.reg),
                               handler->priv);
+    if ( ret == -ERESTART )
+        return IO_RETRY;
     return ret ? IO_HANDLED : IO_ABORT;
 }
 
