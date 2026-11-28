@@ -151,19 +151,39 @@ static struct vcpu *get_vcpu_from_collection(struct virt_its *its,
     return its->d->vcpu[vcpu_id];
 }
 
-/* Set the address of an ITT for a given device ID. */
-static int its_set_itt_address(struct virt_its *its, uint32_t devid,
-                               paddr_t itt_address, uint32_t nr_bits)
+/*
+ * DTEs and ITTEs are naturally aligned and fit in one page. Keep writable
+ * guest RAM mapped while a command updates the corresponding Xen state.
+ */
+static void *its_map_table_entry(struct virt_its *its, paddr_t addr)
 {
-    paddr_t addr = get_baser_phys_addr(its->baser_dev);
-    dev_table_entry_t itt_entry = DEV_TABLE_ENTRY(itt_address, nr_bits);
+    p2m_type_t type;
+    struct page_info *page;
 
-    if ( devid >= its->max_devices )
-        return -ENOENT;
+    ASSERT(spin_is_locked(&its->its_lock));
 
-    return access_guest_memory_by_gpa(its->d,
-                                      addr + devid * sizeof(dev_table_entry_t),
-                                      &itt_entry, sizeof(itt_entry), true);
+    if ( addr == INVALID_PADDR )
+        return NULL;
+
+    page = get_page_from_gfn(its->d, paddr_to_pfn(addr), &type, P2M_ALLOC);
+    if ( !page )
+        return NULL;
+
+    if ( type != p2m_ram_rw )
+    {
+        put_page(page);
+        return NULL;
+    }
+
+    return __map_domain_page(page) + PAGE_OFFSET(addr);
+}
+
+static void its_unmap_table_entry(void *entry)
+{
+    struct page_info *page = mfn_to_page(domain_page_map_to_mfn(entry));
+
+    unmap_domain_page(entry);
+    put_page(page);
 }
 
 /*
@@ -206,6 +226,17 @@ static paddr_t its_get_itte_address(struct virt_its *its,
     return DEV_TABLE_ITT_ADDR(itt) + evid * sizeof(struct vits_itte);
 }
 
+static bool its_resolve_itte(struct virt_its *its, struct vits_itte itte,
+                             struct vcpu **vcpu, uint32_t *vlpi)
+{
+    *vcpu = get_vcpu_from_collection(its, itte.collection);
+    if ( !*vcpu )
+        return false;
+
+    *vlpi = itte.vlpi;
+    return true;
+}
+
 /*
  * Queries the collection and device tables to get the vCPU and virtual
  * LPI number for a given guest event. This first accesses the guest memory
@@ -218,7 +249,6 @@ static bool read_itte(struct virt_its *its, uint32_t devid, uint32_t evid,
 {
     paddr_t addr;
     struct vits_itte itte;
-    struct vcpu *vcpu;
 
     ASSERT(spin_is_locked(&its->its_lock));
 
@@ -229,41 +259,20 @@ static bool read_itte(struct virt_its *its, uint32_t devid, uint32_t evid,
     if ( access_guest_memory_by_gpa(its->d, addr, &itte, sizeof(itte), false) )
         return false;
 
-    vcpu = get_vcpu_from_collection(its, itte.collection);
-    if ( !vcpu )
-        return false;
-
-    *vcpu_ptr = vcpu;
-    *vlpi_ptr = itte.vlpi;
-    return true;
+    return its_resolve_itte(its, itte, vcpu_ptr, vlpi_ptr);
 }
 
-/*
- * Queries the collection and device tables to translate the device ID and
- * event ID and find the appropriate ITTE. The given collection ID and the
- * virtual LPI number are then stored into that entry.
- * If vcpu_ptr is provided, returns the VCPU belonging to that collection.
- * Must be called with the ITS lock held.
- */
-static bool write_itte(struct virt_its *its, uint32_t devid,
-                       uint32_t evid, uint32_t collid, uint32_t vlpi)
+/* Pin the destination before changing Xen's event state. */
+static struct vits_itte *its_map_itte(struct virt_its *its, uint32_t devid,
+                                      uint32_t evid)
 {
-    paddr_t addr;
-    struct vits_itte itte;
+    return its_map_table_entry(its, its_get_itte_address(its, devid, evid));
+}
 
-    ASSERT(spin_is_locked(&its->its_lock));
-
-    addr = its_get_itte_address(its, devid, evid);
-    if ( addr == INVALID_PADDR )
-        return false;
-
-    itte.collection = collid;
-    itte.vlpi = vlpi;
-
-    if ( access_guest_memory_by_gpa(its->d, addr, &itte, sizeof(itte), true) )
-        return false;
-
-    return true;
+static void its_store_itte(struct vits_itte *entry, uint16_t collid,
+                           uint32_t vlpi)
+{
+    *entry = (struct vits_itte){ .vlpi = vlpi, .collection = collid };
 }
 
 /**************************************
@@ -312,6 +321,7 @@ static int its_handle_mapc(struct virt_its *its, uint64_t *cmdptr)
 {
     uint32_t collid = its_cmd_get_collection(cmdptr);
     uint64_t rdbase = its_cmd_mask_field(cmdptr, 2, 16, 44);
+    int ret;
 
     if ( collid >= its->max_collections )
         return -1;
@@ -322,13 +332,13 @@ static int its_handle_mapc(struct virt_its *its, uint64_t *cmdptr)
     spin_lock(&its->its_lock);
 
     if ( its_cmd_get_validbit(cmdptr) )
-        its_set_collection(its, collid, rdbase);
+        ret = its_set_collection(its, collid, rdbase);
     else
-        its_set_collection(its, collid, UNMAPPED_COLLECTION);
+        ret = its_set_collection(its, collid, UNMAPPED_COLLECTION);
 
     spin_unlock(&its->its_lock);
 
-    return 0;
+    return ret;
 }
 
 /*
@@ -577,17 +587,13 @@ static int its_handle_invall(struct virt_its *its, uint64_t *cmdptr)
 
 /* Must be called with the ITS lock held. */
 static int its_discard_event(struct virt_its *its,
-                             uint32_t vdevid, uint32_t vevid)
+                             uint32_t vdevid, uint32_t vevid,
+                             struct vcpu *vcpu, uint32_t vlpi)
 {
     struct pending_irq *p;
     unsigned long flags;
-    struct vcpu *vcpu;
-    uint32_t vlpi;
 
     ASSERT(spin_is_locked(&its->its_lock));
-
-    if ( !read_itte(its, vdevid, vevid, &vcpu, &vlpi) )
-        return -ENOENT;
 
     if ( vlpi == INVALID_LPI )
         return -ENOENT;
@@ -641,8 +647,14 @@ static void its_unmap_device(struct virt_its *its, uint32_t devid)
     ASSERT(is_hardware_domain(its->d));
 
     for ( evid = 0; evid < DEV_TABLE_ITT_SIZE(itt); evid++ )
-        /* Don't care about errors here, clean up as much as possible. */
-        its_discard_event(its, devid, evid);
+    {
+        struct vcpu *vcpu;
+        uint32_t vlpi;
+
+        /* Clean up as much as possible. */
+        if ( read_itte(its, devid, evid, &vcpu, &vlpi) )
+            its_discard_event(its, devid, evid, vcpu, vlpi);
+    }
 
 out:
     spin_unlock(&its->its_lock);
@@ -655,11 +667,24 @@ static int its_handle_mapd(struct virt_its *its, uint64_t *cmdptr)
     unsigned int size = its_cmd_get_size(cmdptr) + 1;
     bool valid = its_cmd_get_validbit(cmdptr);
     paddr_t itt_addr = its_cmd_get_ittaddr(cmdptr);
+    dev_table_entry_t *entry;
+    paddr_t base;
     int ret;
 
     /* Sanitize the number of events. */
     if ( valid && (size > its->evid_bits) )
         return -1;
+
+    if ( devid >= its->max_devices )
+        return -ENOENT;
+
+    spin_lock(&its->its_lock);
+    base = get_baser_phys_addr(its->baser_dev);
+    entry = its_map_table_entry(its, base + devid * sizeof(*entry));
+    spin_unlock(&its->its_lock);
+
+    if ( !entry )
+        return -EINVAL;
 
     if ( !valid )
         /* Discard all events and remove pending LPIs. */
@@ -684,18 +709,19 @@ static int its_handle_mapd(struct virt_its *its, uint64_t *cmdptr)
                                          its->doorbell_address, devid,
                                          BIT(size, UL), valid);
         if ( ret && valid )
-            return ret;
+            goto out;
     }
 
     spin_lock(&its->its_lock);
 
-    if ( valid )
-        ret = its_set_itt_address(its, devid, itt_addr, size);
-    else
-        ret = its_set_itt_address(its, devid, INVALID_PADDR, 1);
+    write_atomic(entry, valid ? DEV_TABLE_ENTRY(itt_addr, size)
+                              : DEV_TABLE_ENTRY(INVALID_PADDR, 1));
 
     spin_unlock(&its->its_lock);
 
+    ret = 0;
+out:
+    its_unmap_table_entry(entry);
     return ret;
 }
 
@@ -707,22 +733,30 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
     uint16_t collid = its_cmd_get_collection(cmdptr);
     struct pending_irq *pirq;
     struct vcpu *vcpu = NULL;
+    struct vits_itte *entry;
     int ret = -1;
 
     if ( its_cmd_get_command(cmdptr) == GITS_CMD_MAPI )
         intid = eventid;
 
     spin_lock(&its->its_lock);
+    entry = its_map_itte(its, devid, eventid);
+    if ( !entry )
+    {
+        spin_unlock(&its->its_lock);
+        return -EINVAL;
+    }
+
     /*
      * Check whether there is a valid existing mapping. If yes, behavior is
      * unpredictable, we choose to ignore this command here.
      * This makes sure we start with a pristine pending_irq below.
      */
-    if ( read_itte(its, devid, eventid, &vcpu, &_intid) &&
+    if ( its_resolve_itte(its, *entry, &vcpu, &_intid) &&
          _intid != INVALID_LPI )
     {
         spin_unlock(&its->its_lock);
-        return -1;
+        goto out;
     }
 
     /* Sanitize collection ID and interrupt ID */
@@ -730,14 +764,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
     if ( !vcpu || intid >= its->d->arch.vgic.nr_lpis )
     {
         spin_unlock(&its->its_lock);
-        return -1;
-    }
-
-    /* Enter the mapping in our virtual ITS tables. */
-    if ( !write_itte(its, devid, eventid, collid, intid) )
-    {
-        spin_unlock(&its->its_lock);
-        return -1;
+        goto out;
     }
 
     spin_unlock(&its->its_lock);
@@ -750,7 +777,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
     pirq = gicv3_assign_guest_event(its->d, its->doorbell_address,
                                     devid, eventid, intid);
     if ( !pirq )
-        goto out_remove_mapping;
+        goto out;
 
     vgic_init_pending_irq(pirq, intid);
 
@@ -779,7 +806,12 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
     write_unlock(&its->d->arch.vgic.pend_lpi_tree_lock);
 
     if ( !ret )
-        return 0;
+    {
+        spin_lock(&its->its_lock);
+        its_store_itte(entry, collid, intid);
+        spin_unlock(&its->its_lock);
+        goto out;
+    }
 
     /*
      * radix_tree_insert() returns an error either due to an internal
@@ -790,10 +822,8 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
 out_remove_host_entry:
     gicv3_remove_guest_event(its->d, its->doorbell_address, devid, eventid);
 
-out_remove_mapping:
-    spin_lock(&its->its_lock);
-    write_itte(its, devid, eventid, UNMAPPED_COLLECTION, INVALID_LPI);
-    spin_unlock(&its->its_lock);
+out:
+    its_unmap_table_entry(entry);
 
     return ret;
 }
@@ -806,26 +836,32 @@ static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
     unsigned long flags;
     struct pending_irq *p;
     struct vcpu *ovcpu, *nvcpu;
+    struct vits_itte *entry;
     uint32_t vlpi;
     int ret = -1;
 
     spin_lock(&its->its_lock);
     /* Check for a mapped LPI and get the LPI number. */
-    if ( !read_itte(its, devid, eventid, &ovcpu, &vlpi) )
+    entry = its_map_itte(its, devid, eventid);
+    if ( !entry )
         goto out_unlock;
+    if ( !its_resolve_itte(its, *entry, &ovcpu, &vlpi) )
+        goto out_put;
 
     if ( vlpi == INVALID_LPI )
-        goto out_unlock;
+        goto out_put;
 
     /* Check the new collection ID and get the new VCPU pointer */
     nvcpu = get_vcpu_from_collection(its, collid);
     if ( !nvcpu )
-        goto out_unlock;
+        goto out_put;
 
     p = gicv3_its_get_event_pending_irq(its->d, its->doorbell_address,
                                         devid, eventid);
     if ( unlikely(!p) )
-        goto out_unlock;
+        goto out_put;
+
+    its_store_itte(entry, collid, vlpi);
 
     /*
      * TODO: This relies on the VCPU being correct in the ITS tables.
@@ -849,12 +885,10 @@ static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
      * become easier with the introduction of a per-IRQ lock.
      */
 
-    /* Now store the new collection in the translation table. */
-    if ( !write_itte(its, devid, eventid, collid, vlpi) )
-        goto out_unlock;
-
     ret = 0;
 
+out_put:
+    its_unmap_table_entry(entry);
 out_unlock:
     spin_unlock(&its->its_lock);
 
@@ -865,18 +899,24 @@ static int its_handle_discard(struct virt_its *its, uint64_t *cmdptr)
 {
     uint32_t devid = its_cmd_get_deviceid(cmdptr);
     uint32_t eventid = its_cmd_get_id(cmdptr);
-    int ret;
+    struct vits_itte *entry;
+    struct vcpu *vcpu;
+    uint32_t vlpi;
+    int ret = -EINVAL;
 
     spin_lock(&its->its_lock);
 
-    /* Remove from the radix tree and remove the host entry. */
-    ret = its_discard_event(its, devid, eventid);
-    if ( ret )
+    entry = its_map_itte(its, devid, eventid);
+    if ( !entry )
         goto out_unlock;
 
-    /* Remove from the guest's ITTE. */
-    if ( !write_itte(its, devid, eventid, UNMAPPED_COLLECTION, INVALID_LPI) )
-        ret = -1;
+    if ( its_resolve_itte(its, *entry, &vcpu, &vlpi) )
+    {
+        ret = its_discard_event(its, devid, eventid, vcpu, vlpi);
+        if ( !ret )
+            its_store_itte(entry, UNMAPPED_COLLECTION, INVALID_LPI);
+    }
+    its_unmap_table_entry(entry);
 
 out_unlock:
     spin_unlock(&its->its_lock);
