@@ -328,6 +328,13 @@ static void gic_update_one_lr(struct vcpu *v, int i)
     {
         bool queued = test_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
 
+        /* A cleared level IRQ must be sampled again before guest entry. */
+        if ( !p->desc && test_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &p->status) )
+        {
+            set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+            queued = true;
+        }
+
         if ( IS_ENABLED(CONFIG_DEBUG) || (!lr_val.hw_status && lr_val.virt.eoi) )
             gic_hw_ops->clear_lr(v, i);
         clear_bit(i, &this_cpu(lr_mask));
@@ -475,6 +482,9 @@ found:
     }
 
 out:
+    if ( v->arch.vgic.check_level_clears )
+        vgic_recheck_level_clears(v);
+
     /* A later mask write must now notify this owner, even before ERET. */
     v->arch.vgic.lrs_live = true;
     spin_unlock(&v->arch.vgic.lock);
@@ -508,9 +518,11 @@ bool gic_clear_pending_irq(struct vcpu *v, struct pending_irq *p)
             ASSERT((!lr.active && !lr.pending) || lr.virq == p->irq);
             if ( lr.active )
             {
-                if ( lr.pending )
+                if ( lr.pending || (!lr.hw_status && lr.virt.eoi) )
                 {
                     lr.pending = false;
+                    if ( !lr.hw_status )
+                        lr.virt.eoi = false;
                     gic_hw_ops->write_lr(v, slot, &lr);
                 }
                 return false;

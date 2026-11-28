@@ -77,6 +77,10 @@ struct pending_irq
 #define GIC_IRQ_GUEST_ENABLED  3
 #define GIC_IRQ_GUEST_MIGRATING   4
 #define GIC_IRQ_GUEST_PRISTINE_LPI  5
+/* A software device has raised its input line. */
+#define GIC_IRQ_GUEST_LINE_HIGH     6
+/* After ICPENDR the pending state follows only that line until a new latch. */
+#define GIC_IRQ_GUEST_CLEAR_ON_LOW  7
     unsigned long status;
     struct irq_desc *desc; /* only set if the irq corresponds to a physical irq */
     unsigned int irq;
@@ -236,6 +240,7 @@ struct vgic_cpu {
     spinlock_t lock;
     /* Recheck resident interrupts on this vCPU before returning to the guest. */
     bool lr_recheck;
+    bool check_level_clears;
     /* Protected by lock, including the final handoff to the guest. */
     bool lrs_live;
     bool dist_rwp;              /* This owner holds one dist_writes reference. */
@@ -363,6 +368,7 @@ int vgic_clear_irqs_pending(struct vcpu *v, struct vgic_irq_rank *rank,
                             uint32_t mask);
 bool gic_clear_pending_irq(struct vcpu *v, struct pending_irq *p);
 void vgic_clear_mapped_pending(struct vcpu *owner, struct pending_irq *p);
+void vgic_recheck_level_clears(struct vcpu *v);
 extern void register_vgic_ops(struct domain *d, const struct vgic_ops *ops);
 int vgic_v2_init(struct domain *d, unsigned int *mmio_count);
 int vgic_v3_init(struct domain *d, unsigned int *mmio_count);

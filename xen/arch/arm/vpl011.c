@@ -47,21 +47,10 @@ static void vpl011_update_interrupt_status(struct domain *d)
     ASSERT(spin_is_locked(&vpl011->lock));
 
 #ifndef CONFIG_NEW_VGIC
-    /*
-     * TODO: PL011 interrupts are level triggered which means
-     * that interrupt needs to be set/clear instead of being
-     * injected. However, currently vGIC does not handle level
-     * triggered interrupts properly. This function needs to be
-     * revisited once vGIC starts handling level triggered
-     * interrupts.
-     */
-
-    /*
-     * Raise an interrupt only if any additional interrupt
-     * status bit has been set since the last time.
-     */
-    if ( uartmis & ~vpl011->shadow_uartmis )
-        vgic_inject_irq(d, NULL, vpl011->virq, true);
+    /* Keep classic rising notifications and report the final deassertion. */
+    if ( (uartmis & ~vpl011->shadow_uartmis) ||
+         (!uartmis && vpl011->shadow_uartmis) )
+        vgic_inject_irq(d, NULL, vpl011->virq, !!uartmis);
 
     vpl011->shadow_uartmis = uartmis;
 #else

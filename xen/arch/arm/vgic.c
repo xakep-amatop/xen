@@ -452,6 +452,98 @@ struct vcpu *vgic_get_target_vcpu(struct vcpu *v, unsigned int virq)
     return v->domain->vcpu[target];
 }
 
+/* Sample an unmapped level source under its owner's vGIC lock. */
+static bool vgic_level_asserted(struct vcpu *v, const struct pending_irq *p)
+{
+    ASSERT(spin_is_locked(&v->arch.vgic.lock));
+    ASSERT(!p->desc);
+
+    if ( p->irq == v->domain->arch.evtchn_irq )
+        return vcpu_info(v, evtchn_upcall_pending);
+
+    if ( p->irq == v->arch.phys_timer.irq )
+    {
+        register_t ctl = read_atomic(&v->arch.phys_timer.ctl);
+
+        return (ctl & (CNTx_CTL_ENABLE | CNTx_CTL_PENDING | CNTx_CTL_MASK)) ==
+               (CNTx_CTL_ENABLE | CNTx_CTL_PENDING);
+    }
+
+    if ( p->irq == v->arch.virt_timer.irq )
+    {
+        register_t ctl;
+        bool expired;
+
+        if ( v == current )
+        {
+            ctl = READ_SYSREG(CNTV_CTL_EL0);
+            expired = ctl & CNTx_CTL_PENDING;
+        }
+        else
+        {
+            uint64_t count = get_cycles() - v->domain->arch.virt_timer_base.offset;
+
+            ASSERT(atomic_read(&v->pause_count) && !v->is_running);
+            ctl = v->arch.virt_timer.ctl;
+            expired = (int64_t)(count - v->arch.virt_timer.cval) >= 0;
+        }
+
+        /*
+         * Xen masks an expired CNTV in hardware when it injects the PPI.
+         * As in vtimer_update_irqs(), this mask is not a deassertion.
+         */
+        return (ctl & CNTx_CTL_ENABLE) && expired &&
+               (!(ctl & CNTx_CTL_MASK) ||
+                test_bit(GIC_IRQ_GUEST_LINE_HIGH, &p->status));
+    }
+
+    return test_bit(GIC_IRQ_GUEST_LINE_HIGH, &p->status);
+}
+
+void vgic_recheck_level_clears(struct vcpu *v)
+{
+    struct pending_irq *p, *tmp;
+
+    ASSERT(v == current && spin_is_locked(&v->arch.vgic.lock));
+    v->arch.vgic.check_level_clears = false;
+    list_for_each_entry_safe ( p, tmp, &v->arch.vgic.inflight_irqs, inflight )
+    {
+        if ( !test_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &p->status) )
+            continue;
+
+        if ( p->desc )
+            clear_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &p->status);
+        else if ( vgic_level_asserted(v, p) )
+        {
+            v->arch.vgic.check_level_clears = true;
+            if ( test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
+            {
+                struct gic_lr lr;
+                bool enabled = read_atomic(&v->domain->arch.vgic.enabled) &&
+                               test_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
+
+                ASSERT(p->lr < gic_get_nr_lrs());
+                gic_hw_ops->read_lr(v, p->lr, &lr);
+                ASSERT(!lr.hw_status && lr.virq == p->irq);
+                /* Re-sample a held level on deactivation. */
+                if ( lr.virt.eoi != enabled ||
+                     (enabled && lr.active && !lr.pending) )
+                {
+                    lr.virt.eoi = enabled;
+                    if ( enabled && lr.active )
+                        lr.pending = true;
+                    gic_hw_ops->write_lr(v, p->lr, &lr);
+                }
+            }
+        }
+        else
+        {
+            clear_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &p->status);
+            gic_clear_pending_irq(v, p);
+        }
+    }
+}
+
 enum vgic_state_field
 {
     VGIC_PENDING,
@@ -481,6 +573,16 @@ static bool vgic_sample_irq(struct vcpu *owner, struct pending_irq *p,
             /* An inactive slot need not retain its INTID. */
             ASSERT((!lr.pending && !lr.active) || lr.virq == p->irq);
         }
+    }
+
+    /* A cleared software latch cannot outlive the device line. */
+    if ( field == VGIC_PENDING && !p->desc &&
+         test_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &p->status) )
+    {
+        if ( owner != current && !paused )
+            return false;
+        *value = inflight && vgic_level_asserted(owner, p);
+        return true;
     }
 
     if ( field == VGIC_ACTIVE )
@@ -634,7 +736,11 @@ static struct vcpu *vgic_move_spi_owner(struct vgic_irq_rank *rank,
     spin_lock(&new->arch.vgic.lock);
     rank->owner[p->irq & INTERRUPT_RANK_MASK] = new->vcpu_id;
     if ( inflight )
+    {
+        if ( test_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &p->status) )
+            new->arch.vgic.check_level_clears = true;
         vgic_queue_irq(new, p);
+    }
 
     return new;
 }
@@ -961,9 +1067,18 @@ static void vgic_clear_one_pending(struct vcpu *v, struct vgic_irq_rank *rank,
     spin_lock(&owner->arch.vgic.lock);
     if ( desc )
         vgic_clear_mapped_pending(owner, p);
-    else if ( irq < NR_GIC_SGI ||
-              vgic_get_virq_type(v, rank->index, bit) == IRQ_TYPE_EDGE_RISING )
+    else if ( !list_empty(&p->inflight) && irq >= NR_GIC_SGI &&
+              vgic_get_virq_type(v, rank->index, bit) == IRQ_TYPE_LEVEL_HIGH &&
+              vgic_level_asserted(owner, p) )
+    {
+        set_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &p->status);
+        owner->arch.vgic.check_level_clears = true;
+    }
+    else
+    {
+        clear_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &p->status);
         gic_clear_pending_irq(owner, p);
+    }
     spin_unlock(&owner->arch.vgic.lock);
     spin_unlock(&rank->route_lock);
     spin_unlock_irqrestore(lock, flags);
@@ -993,6 +1108,10 @@ int vgic_clear_irqs_pending(struct vcpu *v, struct vgic_irq_rank *rank,
         domain_unpause_except_self(v->domain);
     return 1;
 }
+
+static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
+                                 unsigned int virq, bool level,
+                                 unsigned int source, bool device);
 
 void vgic_set_irqs_pending(struct vcpu *v, uint32_t r, unsigned int rank)
 {
@@ -1035,13 +1154,9 @@ void vgic_set_irqs_pending(struct vcpu *v, uint32_t r, unsigned int rank)
          * to v, otherwise we should let the function figuring out the
          * correct vCPU.
          */
-        vgic_inject_irq(v->domain, private ? v : NULL, irq, true);
+        vgic_inject_irq_from(v->domain, private ? v : NULL, irq, true, 0, false);
     }
 }
-
-static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
-                                 unsigned int virq, bool level,
-                                 unsigned int source);
 
 bool vgic_to_sgi(struct vcpu *v, register_t sgir, enum gic_sgi_mode irqmode,
                  int virq, const struct sgi_target *target)
@@ -1070,7 +1185,7 @@ bool vgic_to_sgi(struct vcpu *v, register_t sgir, enum gic_sgi_mode irqmode,
                         sgir, target->list, vcpuid);
                 continue;
             }
-            vgic_inject_irq_from(d, d->vcpu[vcpuid], virq, true, v->vcpu_id);
+            vgic_inject_irq_from(d, d->vcpu[vcpuid], virq, true, v->vcpu_id, false);
         }
         break;
     case SGI_TARGET_OTHERS:
@@ -1079,12 +1194,12 @@ bool vgic_to_sgi(struct vcpu *v, register_t sgir, enum gic_sgi_mode irqmode,
         {
             if ( i != v->vcpu_id && d->vcpu[i] != NULL &&
                  is_vcpu_online(d->vcpu[i]) )
-                vgic_inject_irq_from(d, d->vcpu[i], virq, true, v->vcpu_id);
+                vgic_inject_irq_from(d, d->vcpu[i], virq, true, v->vcpu_id, false);
         }
         break;
     case SGI_TARGET_SELF:
         perfc_incr(vgic_sgi_self);
-        vgic_inject_irq_from(d, v, virq, true, v->vcpu_id);
+        vgic_inject_irq_from(d, v, virq, true, v->vcpu_id, false);
         break;
     default:
         gprintk(XENLOG_WARNING,
@@ -1174,6 +1289,7 @@ void vgic_clear_pending_irqs(struct vcpu *v)
             clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
             p->lr = GIC_INVALID_LR;
         }
+        clear_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &p->status);
         list_del_init(&p->inflight);
         gic_remove_from_lr_pending(v, p);
     }
@@ -1246,16 +1362,13 @@ void vgic_set_dist_enabled(struct vcpu *v, bool enabled)
 
 static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
                                  unsigned int virq, bool level,
-                                 unsigned int source)
+                                 unsigned int source, bool device)
 {
     struct pending_irq *n;
     unsigned long flags;
 
-    /*
-     * For edge triggered interrupts we always ignore a "falling edge".
-     * For level triggered interrupts we shouldn't, but do anyways.
-     */
-    if ( !level )
+    /* Only a software SPI device reports falling edges here. */
+    if ( !level && (!device || !vgic_is_spi(d, virq)) )
         return;
 
     if ( !v )
@@ -1275,6 +1388,39 @@ static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
         spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
         return;
     }
+
+    if ( device && !n->desc &&
+         (vgic_is_spi(d, virq) || virq == v->arch.virt_timer.irq) )
+    {
+        if ( level )
+            set_bit(GIC_IRQ_GUEST_LINE_HIGH, &n->status);
+        else
+            clear_bit(GIC_IRQ_GUEST_LINE_HIGH, &n->status);
+    }
+
+    if ( !level )
+    {
+        bool kick = false;
+
+        if ( !n->desc && test_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &n->status) )
+        {
+            if ( v == current || !test_bit(GIC_IRQ_GUEST_VISIBLE, &n->status) )
+            {
+                clear_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &n->status);
+                gic_clear_pending_irq(v, n);
+            }
+            else
+                kick = v->arch.vgic.lrs_live;
+        }
+        spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
+        if ( kick )
+            vcpu_kick(v);
+        return;
+    }
+
+    /* A fresh ISPENDR write establishes an independent software latch. */
+    if ( !device || list_empty(&n->inflight) )
+        clear_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &n->status);
 
     /* Publish a fresh physical acknowledgement under the LR fold's lock. */
     if ( n->desc )
@@ -1317,7 +1463,7 @@ out:
 void vgic_inject_irq(struct domain *d, struct vcpu *v, unsigned int virq,
                      bool level)
 {
-    vgic_inject_irq_from(d, v, virq, level, 0);
+    vgic_inject_irq_from(d, v, virq, level, 0, true);
 }
 
 bool vgic_evtchn_irq_pending(struct vcpu *v)
