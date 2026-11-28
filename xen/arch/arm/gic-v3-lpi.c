@@ -14,6 +14,7 @@
 #include <xen/lib.h>
 #include <xen/mm.h>
 #include <xen/param.h>
+#include <xen/perfc.h>
 #include <xen/sched.h>
 #include <xen/sizes.h>
 #include <xen/warning.h>
@@ -165,6 +166,11 @@ uint64_t gicv3_get_redist_address(unsigned int cpu, bool use_pta)
         return per_cpu(lpi_redist, cpu).redist_id << 16;
 }
 
+/* Short routing sample for board bring-up. Leave disabled for benchmarks. */
+static bool __ro_after_init trace_host_lpis;
+boolean_param("its-lpi-trace", trace_host_lpis);
+static DEFINE_PER_CPU(unsigned int, lpi_trace_count);
+
 /*
  * Handle incoming LPIs, which are a bit special, because they are potentially
  * numerous and also only get injected into guests. Treat them specially here,
@@ -216,6 +222,14 @@ void gicv3_do_LPI(unsigned int lpi)
      * See the thread around here for some background:
      * https://lists.xen.org/archives/html/xen-devel/2016-12/msg00003.html
      */
+    perfc_incr(host_lpi_deliveries);
+    if ( unlikely(trace_host_lpis) && this_cpu(lpi_trace_count) < 32 )
+    {
+        ++this_cpu(lpi_trace_count);
+        printk(XENLOG_INFO "Host LPI %u on pCPU%u -> d%u vLPI %u\n",
+               lpi, smp_processor_id(), hlpi.dom_id, hlpi.virt_lpi);
+    }
+
     vgic_vcpu_inject_lpi(d, hlpi.virt_lpi);
 
     rcu_unlock_domain(d);
