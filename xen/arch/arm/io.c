@@ -59,8 +59,12 @@ static enum io_state handle_read(const struct mmio_handler *handler,
      * setting r).
      */
     register_t r = 0;
+    int rc;
 
-    if ( !handler->ops->read(v, info, &r, handler->priv) )
+    rc = handler->ops->read(v, info, &r, handler->priv);
+    if ( rc == -ERESTART )
+        return IO_RETRY;
+    if ( !rc )
         return IO_ABORT;
 
     ASSERT((r & ~GENMASK((1U << info->dabt.size) * 8 - 1, 0)) == 0);
