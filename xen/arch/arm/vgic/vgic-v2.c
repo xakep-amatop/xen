@@ -78,7 +78,7 @@ void vgic_v2_fold_lr_state(struct vcpu *vcpu)
         struct vgic_irq *irq;
         struct irq_desc *desc = NULL;
 
-        gic_hw_ops->read_lr(lr, &lr_val);
+        gic_hw_ops->read_lr(vcpu, lr, &lr_val);
 
         /*
          * TODO: Possible optimization to avoid reading LRs:

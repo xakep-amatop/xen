@@ -1272,15 +1272,17 @@ static void gicv3_clear_lr(int lr)
     gicv3_ich_write_lr(lr, 0);
 }
 
-static void gicv3_read_lr(int lr, struct gic_lr *lr_reg)
+static void gicv3_read_lr(const struct vcpu *v, unsigned int lr,
+                          struct gic_lr *lr_reg)
 {
     uint64_t lrv;
 
-    lrv = gicv3_ich_read_lr(lr);
+    ASSERT(v == current || (atomic_read(&v->pause_count) && !v->is_running));
+    lrv = v == current ? gicv3_ich_read_lr(lr) : v->arch.gic.v3.lr[lr];
 
     lr_reg->virq = (lrv >> ICH_LR_VIRTUAL_SHIFT) & ICH_LR_VIRTUAL_MASK;
     /* In legacy mode bits [12:10] hold the SGI source PE. */
-    if ( current->domain->arch.vgic.version == GIC_V2 )
+    if ( v->domain->arch.vgic.version == GIC_V2 )
         lr_reg->virq &= GICC_IA_IRQ;
 
     lr_reg->priority  = (lrv >> ICH_LR_PRIORITY_SHIFT) & ICH_LR_PRIORITY_MASK;
@@ -1294,7 +1296,7 @@ static void gicv3_read_lr(int lr, struct gic_lr *lr_reg)
     {
         lr_reg->virt.eoi = (lrv & ICH_LR_MAINTENANCE_IRQ);
         /* Source only exists in GICv2 compatible mode */
-        if ( current->domain->arch.vgic.version == GIC_V2 )
+        if ( v->domain->arch.vgic.version == GIC_V2 )
         {
             /*
              * This is only valid for SGI, but it does not matter to always

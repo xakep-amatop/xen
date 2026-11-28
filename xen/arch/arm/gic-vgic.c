@@ -151,7 +151,7 @@ static unsigned int gic_find_unused_lr(struct vcpu *v,
         {
             struct gic_lr lr_val;
 
-            gic_hw_ops->read_lr(used_lr, &lr_val);
+            gic_hw_ops->read_lr(v, used_lr, &lr_val);
             if ( lr_val.virq == p->irq )
                 return used_lr;
         }
@@ -209,7 +209,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         }
     }
 
-    gic_hw_ops->read_lr(i, &lr_val);
+    gic_hw_ops->read_lr(v, i, &lr_val);
     irq = lr_val.virq;
     p = irq_to_pending(v, irq);
     /*
@@ -439,7 +439,7 @@ found:
             {
                 struct gic_lr val;
 
-                gic_hw_ops->read_lr(lr, &val);
+                gic_hw_ops->read_lr(v, lr, &val);
                 ASSERT(val.pending && !val.active);
                 v->arch.vgic.sgi_sources[p_r->irq] |= BIT(val.virt.source, U);
             }

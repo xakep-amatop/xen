@@ -167,7 +167,7 @@ static uint32_t vgic_v2_read_private_active(struct vcpu *v)
     {
         struct gic_lr lr;
 
-        gic_hw_ops->read_lr(i, &lr);
+        gic_hw_ops->read_lr(v, i, &lr);
         if ( lr.active && lr.virq < NR_LOCAL_IRQS )
             active |= BIT(lr.virq, U);
     }

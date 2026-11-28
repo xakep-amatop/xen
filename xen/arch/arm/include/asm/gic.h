@@ -431,7 +431,8 @@ struct gic_hw_operations {
     /* Clear LR register */
     void (*clear_lr)(int lr);
     /* Read LR register and populate gic_lr structure */
-    void (*read_lr)(int lr, struct gic_lr *lr_reg);
+    /* The caller must synchronously pause a non-current vCPU before reading. */
+    void (*read_lr)(const struct vcpu *v, unsigned int lr, struct gic_lr *lr_reg);
     /* Write LR register from gic_lr structure */
     void (*write_lr)(int lr, const struct gic_lr *lr_reg);
     /* Read VMCR priority */
