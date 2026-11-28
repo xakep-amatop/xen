@@ -46,7 +46,7 @@ static inline void gic_set_lr(struct vcpu *v, int lr, struct pending_irq *p)
     ASSERT(!local_irq_is_enabled());
 
     /* A new occupant supersedes any outstanding sync for this slot. */
-    v->arch.vgic.sgi_sync &= ~BIT(lr, ULL);
+    v->arch.vgic.lr_sync &= ~BIT(lr, ULL);
     clear_bit(GIC_IRQ_GUEST_PRISTINE_LPI, &p->status);
     clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
 
@@ -200,13 +200,15 @@ static void gic_update_one_lr(struct vcpu *v, int i)
     ASSERT(spin_is_locked(&v->arch.vgic.lock));
     ASSERT(!local_irq_is_enabled());
 
-    if ( v->arch.vgic.sgi_sync & BIT(i, ULL) )
+    if ( v->arch.vgic.lr_sync & BIT(i, ULL) )
     {
-        v->arch.vgic.sgi_sync &= ~BIT(i, ULL);
-        if ( !test_bit(i, &this_cpu(lr_mask)) )
+        v->arch.vgic.lr_sync &= ~BIT(i, ULL);
+        /* GICv3 marks only slots discarded by CPU_ON. */
+        if ( v->domain->arch.vgic.version == GIC_V3 ||
+             !test_bit(i, &this_cpu(lr_mask)) )
         {
-            /* CPU_ON discarded this slot while the LRs were saved. */
             gic_hw_ops->clear_lr(i);
+            clear_bit(i, &this_cpu(lr_mask));
             return;
         }
     }
@@ -418,8 +420,8 @@ static void gic_restore_pending_irqs(struct vcpu *v)
         v->arch.vgic.lr_recheck = false;
     }
 
-    /* A sender may have arrived while this vCPU's LRs were saved. */
-    for_each_set_bit ( slot, v->arch.vgic.sgi_sync )
+    /* Fold deferred SGI senders and clear slots discarded by CPU_ON. */
+    for_each_set_bit ( slot, v->arch.vgic.lr_sync )
         gic_update_one_lr(v, slot);
 
     if ( !read_atomic(&v->domain->arch.vgic.enabled) ||

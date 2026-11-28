@@ -215,8 +215,8 @@ struct vgic_cpu {
 
     /* GICv2 SGI senders waiting outside the LRs, protected by lock. */
     uint8_t sgi_sources[NR_GIC_SGI];
-    /* LR slots to reconcile before this vCPU re-enters the guest. */
-    uint64_t sgi_sync;
+    /* Slots with GICv2 SGI updates or a deferred CPU_ON discard. */
+    uint64_t lr_sync;
 
     /* This list is ordered by IRQ priority and it is used to keep
      * track of the IRQs that the VGIC injected into the guest.

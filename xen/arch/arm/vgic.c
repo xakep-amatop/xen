@@ -932,7 +932,7 @@ void vgic_clear_pending_irqs(struct vcpu *v)
         {
             p = &v->arch.vgic.pending_irqs[irq];
             if ( test_and_clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
-                v->arch.vgic.sgi_sync |= BIT(p->lr, ULL);
+                v->arch.vgic.lr_sync |= BIT(p->lr, ULL);
             clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
             clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
             p->lr = GIC_INVALID_LR;
@@ -959,8 +959,24 @@ void vgic_clear_pending_irqs(struct vcpu *v)
             if ( p->desc )
                 continue;
         }
+        else
+        {
+            clear_bit(GIC_IRQ_GUEST_VISIBLE, &p->status);
+            clear_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
+            clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+            p->lr = GIC_INVALID_LR;
+        }
         list_del_init(&p->inflight);
         gic_remove_from_lr_pending(v, p);
+    }
+    if ( v->domain->arch.vgic.version == GIC_V3 )
+    {
+        /*
+         * The GIC restores every raw LR. An LPI may already have been
+         * unmapped and have no inflight entry. Discard every unretained
+         * slot on the owner, even if CPU_OFF has yet to save its LR mask.
+         */
+        v->arch.vgic.lr_sync = GENMASK_ULL(gic_get_nr_lrs() - 1, 0) & ~lr_mask;
     }
     v->arch.lr_mask = lr_mask;
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
@@ -1068,7 +1084,7 @@ static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
         ASSERT(source < 8);
         v->arch.vgic.sgi_sources[virq] |= BIT(source, U);
         if ( test_bit(GIC_IRQ_GUEST_VISIBLE, &n->status) )
-            v->arch.vgic.sgi_sync |= BIT(n->lr, ULL);
+            v->arch.vgic.lr_sync |= BIT(n->lr, ULL);
     }
     set_bit(GIC_IRQ_GUEST_QUEUED, &n->status);
 
