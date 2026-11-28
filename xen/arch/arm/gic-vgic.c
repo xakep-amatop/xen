@@ -15,6 +15,7 @@
 #include <asm/domain.h>
 #include <asm/gic.h>
 #include <asm/vgic.h>
+#include <asm/vtimer.h>
 
 #define lr_all_full()                                           \
     (this_cpu(lr_mask) == (-1ULL >> (64 - gic_get_nr_lrs())))
@@ -64,6 +65,16 @@ static inline void gic_set_lr(struct vcpu *v, int lr, struct pending_irq *p)
             set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
             val.virt.eoi = true;
         }
+        if ( gic_hw_version() == GIC_V2 )
+            val.priority = GIC_PRI_TO_GUEST(val.priority);
+        gic_hw_ops->write_lr(v, lr, &val);
+    }
+    else if ( p->irq == v->arch.virt_timer.irq )
+    {
+        /* Resample the timer output when the guest deactivates its PPI. */
+        struct gic_lr val = { .virq = p->irq, .pending = true,
+                              .priority = p->priority, .virt.eoi = true };
+
         if ( gic_hw_version() == GIC_V2 )
             val.priority = GIC_PRI_TO_GUEST(val.priority);
         gic_hw_ops->write_lr(v, lr, &val);
@@ -329,7 +340,10 @@ static void gic_update_one_lr(struct vcpu *v, int i)
         bool queued = test_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
 
         /* A cleared level IRQ must be sampled again before guest entry. */
-        if ( !p->desc && test_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &p->status) )
+        if ( !p->desc && (test_bit(GIC_IRQ_GUEST_CLEAR_ON_LOW, &p->status) ||
+                          (irq == v->arch.virt_timer.irq &&
+                           vgic_vtimer_is_level(v) &&
+                           vtimer_output_asserted(READ_SYSREG(CNTV_CTL_EL0)))) )
         {
             set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
             queued = true;
@@ -522,7 +536,7 @@ bool gic_clear_pending_irq(struct vcpu *v, struct pending_irq *p)
                 {
                     lr.pending = false;
                     if ( !lr.hw_status )
-                        lr.virt.eoi = false;
+                        lr.virt.eoi = p->irq == v->arch.virt_timer.irq;
                     gic_hw_ops->write_lr(v, slot, &lr);
                 }
                 return false;

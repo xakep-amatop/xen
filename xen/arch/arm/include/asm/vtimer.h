@@ -26,6 +26,14 @@ extern bool vtimer_emulate(struct cpu_user_regs *regs, union hsr hsr);
 extern void virt_timer_save(struct vcpu *v);
 extern void virt_timer_restore(struct vcpu *v);
 extern void vcpu_timer_destroy(struct vcpu *v);
+static inline bool vtimer_output_asserted(register_t ctl)
+{
+    return (ctl & (CNTx_CTL_ENABLE | CNTx_CTL_MASK | CNTx_CTL_PENDING)) ==
+           (CNTx_CTL_ENABLE | CNTx_CTL_PENDING);
+}
+
+void vtimer_mask_host_irq(bool mask);
+void vtimer_rearm_host_irq(struct vcpu *v);
 void vtimer_update_irqs(struct vcpu *v);
 
 #endif

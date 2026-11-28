@@ -488,13 +488,8 @@ static bool vgic_level_asserted(struct vcpu *v, const struct pending_irq *p)
             expired = (int64_t)(count - v->arch.virt_timer.cval) >= 0;
         }
 
-        /*
-         * Xen masks an expired CNTV in hardware when it injects the PPI.
-         * As in vtimer_update_irqs(), this mask is not a deassertion.
-         */
-        return (ctl & CNTx_CTL_ENABLE) && expired &&
-               (!(ctl & CNTx_CTL_MASK) ||
-                test_bit(GIC_IRQ_GUEST_LINE_HIGH, &p->status));
+        return (ctl & (CNTx_CTL_ENABLE | CNTx_CTL_MASK)) == CNTx_CTL_ENABLE &&
+               expired;
     }
 
     return test_bit(GIC_IRQ_GUEST_LINE_HIGH, &p->status);
@@ -959,6 +954,15 @@ void vgic_disable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
 
 #define VGIC_ICFG_MASK(intr) (1U << ((2 * ((intr) % 16)) + 1))
 
+/* LR folding holds the queue lock, which nests inside the rank lock. */
+bool vgic_vtimer_is_level(const struct vcpu *v)
+{
+    unsigned int irq = v->arch.virt_timer.irq;
+    const struct vgic_irq_rank *rank = v->arch.vgic.private_irqs;
+
+    return !(read_atomic(&rank->icfg[irq / 16]) & VGIC_ICFG_MASK(irq));
+}
+
 /* The function should be called with the rank lock taken */
 static inline unsigned int vgic_get_virq_type(struct vcpu *v,
                                               unsigned int n,
@@ -1346,8 +1350,9 @@ static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
     struct pending_irq *n;
     unsigned long flags;
 
-    /* Only a software SPI device reports falling edges here. */
-    if ( !level && (!device || !vgic_is_spi(d, virq)) )
+    /* These software inputs report both transitions of the device line. */
+    if ( !level && (!device || (!vgic_is_spi(d, virq) &&
+                                (!v || virq != v->arch.virt_timer.irq))) )
         return;
 
     if ( !v )
@@ -1364,6 +1369,18 @@ static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
     /* If an LPI has been removed, there is nothing to inject here. */
     if ( unlikely(!n) )
     {
+        spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
+        return;
+    }
+
+    /* Coalesce the same timer assertion observed again on vCPU restore. */
+    if ( device && level && virq == v->arch.virt_timer.irq &&
+         test_bit(GIC_IRQ_GUEST_LINE_HIGH, &n->status) &&
+         !list_empty(&n->inflight) && vgic_vtimer_is_level(v) )
+    {
+        /* A background timer can wake a blocked owner of this pending IRQ. */
+        if ( v != current && is_vcpu_online(v) )
+            goto out;
         spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
         return;
     }

@@ -28,6 +28,7 @@
 #include <asm/platform.h>
 #include <asm/system.h>
 #include <asm/vgic.h>
+#include <asm/vtimer.h>
 
 uint64_t __read_mostly boot_count;
 
@@ -262,6 +263,8 @@ static void htimer_interrupt(int irq, void *dev_id)
 
 static void vtimer_interrupt(int irq, void *dev_id)
 {
+    register_t ctl;
+
     /*
      * Edge-triggered interrupts can be used for the virtual timer. Even
      * if the timer output signal is masked in the context switch, the
@@ -275,10 +278,16 @@ static void vtimer_interrupt(int irq, void *dev_id)
     if ( unlikely(is_idle_vcpu(current)) )
         return;
 
-    perfc_incr(virt_timer_irqs);
+    ctl = READ_SYSREG(CNTV_CTL_EL0);
+    if ( !vtimer_output_asserted(ctl) )
+        return;
 
-    current->arch.virt_timer.ctl = READ_SYSREG(CNTV_CTL_EL0);
-    WRITE_SYSREG(current->arch.virt_timer.ctl | CNTx_CTL_MASK, CNTV_CTL_EL0);
+    perfc_incr(virt_timer_irqs);
+    if ( vgic_vtimer_is_level(current) )
+        vtimer_mask_host_irq(true);
+    else
+        /* Preserve the rearm handshake for a guest-programmed edge PPI. */
+        WRITE_SYSREG(ctl | CNTx_CTL_MASK, CNTV_CTL_EL0);
     vgic_inject_irq(current->domain, current, current->arch.virt_timer.irq, true);
 }
 

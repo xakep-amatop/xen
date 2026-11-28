@@ -2321,6 +2321,7 @@ void asmlinkage leave_hypervisor_to_guest(void)
         check_for_pcpu_work();
     check_for_pcpu_work();
 
+    vtimer_rearm_host_irq(current);
     vgic_sync_to_lrs();
 
     /*

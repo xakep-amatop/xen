@@ -190,6 +190,12 @@ struct vgic_cpu {
     uint32_t num_id_bits;
 };
 
+/* The new vGIC exposes level-triggered timer PPIs. */
+static inline bool vgic_vtimer_is_level(const struct vcpu *v)
+{
+    return true;
+}
+
 static inline paddr_t vgic_cpu_base(const struct vgic_dist *vgic)
 {
     return vgic->cbase;

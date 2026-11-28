@@ -10,6 +10,7 @@
 
 #include <xen/acpi.h>
 #include <xen/lib.h>
+#include <xen/irq.h>
 #include <xen/perfc.h>
 #include <xen/sched.h>
 #include <xen/time.h>
@@ -47,7 +48,9 @@ static void phys_timer_expired(void *data)
 static void virt_timer_expired(void *data)
 {
     struct vtimer *t = data;
-    t->ctl |= CNTx_CTL_MASK;
+
+    if ( !vgic_vtimer_is_level(t->v) )
+        t->ctl |= CNTx_CTL_MASK;
     vgic_inject_irq(t->v->domain, t->v, t->irq, true);
     perfc_incr(vtimer_virt_inject);
 }
@@ -138,6 +141,59 @@ void vcpu_timer_destroy(struct vcpu *v)
     kill_timer(&v->arch.phys_timer.timer);
 }
 
+/*
+ * Suppress repeated physical assertions at the banked PPI. CNTV_CTL belongs
+ * to the guest, including while its timer interrupt is pending or active.
+ */
+static DEFINE_PER_CPU(bool, vtimer_irq_masked);
+
+void vtimer_mask_host_irq(bool mask)
+{
+    unsigned long flags;
+
+    local_irq_save(flags);
+    if ( this_cpu(vtimer_irq_masked) != mask )
+    {
+        struct irq_desc *desc = irq_to_desc(timer_get_irq(TIMER_VIRT_PPI));
+
+        spin_lock(&desc->lock);
+        if ( mask )
+            desc->handler->disable(desc);
+        else
+            desc->handler->enable(desc);
+        spin_unlock(&desc->lock);
+        this_cpu(vtimer_irq_masked) = mask;
+    }
+    local_irq_restore(flags);
+}
+
+void vtimer_rearm_host_irq(struct vcpu *v)
+{
+    register_t ctl;
+    bool high;
+
+    ASSERT(!local_irq_is_enabled() && v == current);
+
+    if ( !this_cpu(vtimer_irq_masked) )
+        return;
+    ctl = READ_SYSREG(CNTV_CTL_EL0);
+    high = vtimer_output_asserted(ctl);
+    if ( high && !vgic_vtimer_is_level(v) )
+    {
+        /* The guest selected edge triggering while the PPI was gated. */
+        WRITE_SYSREG(ctl | CNTx_CTL_MASK, CNTV_CTL_EL0);
+        isb();
+    }
+    else
+    {
+        /* Expiry may have raced with folding the previous timer LR. */
+        vgic_inject_irq(v->domain, v, v->arch.virt_timer.irq, high);
+        if ( high )
+            return;
+    }
+    vtimer_mask_host_irq(false);
+}
+
 void virt_timer_save(struct vcpu *v)
 {
     ASSERT(!is_idle_vcpu(v));
@@ -145,13 +201,20 @@ void virt_timer_save(struct vcpu *v)
     v->arch.virt_timer.ctl = READ_SYSREG(CNTV_CTL_EL0);
     WRITE_SYSREG(v->arch.virt_timer.ctl & ~CNTx_CTL_ENABLE, CNTV_CTL_EL0);
     v->arch.virt_timer.cval = READ_SYSREG64(CNTV_CVAL_EL0);
-    if ( (v->arch.virt_timer.ctl & CNTx_CTL_ENABLE) &&
-         !(v->arch.virt_timer.ctl & CNTx_CTL_MASK))
+    if ( this_cpu(vtimer_irq_masked) &&
+         !vtimer_output_asserted(v->arch.virt_timer.ctl) )
+        vgic_inject_irq(v->domain, v, v->arch.virt_timer.irq, false);
+
+    if ( (v->arch.virt_timer.ctl & (CNTx_CTL_ENABLE | CNTx_CTL_MASK)) ==
+         CNTx_CTL_ENABLE )
     {
         set_timer(&v->arch.virt_timer.timer,
                   v->domain->arch.virt_timer_base.nanoseconds +
                   ticks_to_ns(v->arch.virt_timer.cval));
     }
+    /* The outgoing timer must be stopped before releasing this CPU's PPI. */
+    isb();
+    vtimer_mask_host_irq(false);
 }
 
 void virt_timer_restore(struct vcpu *v)
@@ -355,21 +418,13 @@ bool vtimer_emulate(struct cpu_user_regs *regs, union hsr hsr)
 static void vtimer_update_irq(struct vcpu *v, struct vtimer *vtimer,
                               register_t vtimer_ctl)
 {
-    bool level;
-
-    /* Filter for the three bits that determine the status of the timer */
-    vtimer_ctl &= (CNTx_CTL_ENABLE | CNTx_CTL_PENDING | CNTx_CTL_MASK);
-
-    /* The level is high if the timer is pending and enabled, but not masked. */
-    level = (vtimer_ctl == (CNTx_CTL_ENABLE | CNTx_CTL_PENDING));
-
     /*
      * This is mostly here to *lower* the virtual interrupt line if the timer
      * is no longer pending.
      * We would have injected an IRQ already via SOFTIRQ when the timer expired.
      * Doing it here again is basically a NOP if the line was already high.
      */
-    vgic_inject_irq(v->domain, v, vtimer->irq, level);
+    vgic_inject_irq(v->domain, v, vtimer->irq, vtimer_output_asserted(vtimer_ctl));
 }
 
 /**
@@ -383,19 +438,7 @@ static void vtimer_update_irq(struct vcpu *v, struct vtimer *vtimer,
  */
 void vtimer_update_irqs(struct vcpu *v)
 {
-    /*
-     * For the virtual timer we read the current state from the hardware.
-     * Technically we should keep the CNTx_CTL_MASK bit here, to catch if
-     * the timer interrupt is masked. However Xen *always* masks the timer
-     * upon entering the hypervisor, leaving it up to the guest to un-mask it.
-     * So we would always read a "low" level, despite the condition being
-     * actually "high".  Ignoring the mask bit solves this (for now).
-     *
-     * TODO: The proper fix for this is to make vtimer vIRQ hardware mapped,
-     * but this requires reworking the arch timer to implement this.
-     */
-    vtimer_update_irq(v, &v->arch.virt_timer,
-                      READ_SYSREG(CNTV_CTL_EL0) & ~CNTx_CTL_MASK);
+    vtimer_update_irq(v, &v->arch.virt_timer, READ_SYSREG(CNTV_CTL_EL0));
 
     /* For the physical timer we rely on our emulated state. */
     vtimer_update_irq(v, &v->arch.phys_timer, v->arch.phys_timer.ctl);
