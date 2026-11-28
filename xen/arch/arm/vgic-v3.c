@@ -847,12 +847,12 @@ static int __vgic_v3_distr_common_mmio_write(const char *name, struct vcpu *v,
         vgic_lock_rank(v, rank, flags);
         /* Cover the whole word while registering its affected SPI owners. */
         if ( rank->index )
-            (void)atomic_inc_return(&v->domain->arch.vgic.spi_writes);
+            (void)atomic_inc_return(&v->domain->arch.vgic.dist_writes);
         tr = rank->ienable;
         vreg_reg32_clearbits(&rank->ienable, r, info);
         vgic_disable_irqs(v, (~rank->ienable) & tr, rank->index);
         if ( rank->index )
-            (void)atomic_dec_return(&v->domain->arch.vgic.spi_writes);
+            (void)atomic_dec_return(&v->domain->arch.vgic.dist_writes);
         vgic_unlock_rank(v, rank, flags);
         return 1;
 
@@ -1191,7 +1191,7 @@ static int vgic_v3_distr_mmio_read(struct vcpu *v, mmio_info_t *info,
         ctlr = VGICD_CTLR_DEFAULT;
         if ( v->domain->arch.vgic.enabled )
             ctlr |= GICD_CTLR_ENABLE_G1A;
-        if ( atomic_read(&v->domain->arch.vgic.spi_writes) )
+        if ( atomic_read(&v->domain->arch.vgic.dist_writes) )
             ctlr |= GICD_CTLR_RWP;
         *r = vreg_reg32_extract(ctlr, info);
         vgic_unlock(v);

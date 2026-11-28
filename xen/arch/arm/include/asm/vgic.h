@@ -150,8 +150,8 @@ struct vgic_dist {
     spinlock_t lock;
     /* The guest has one interrupt group. LR and wakeup paths sample this. */
     bool enabled;
-    /* ICENABLER writes being published and live owners still to acknowledge. */
-    atomic_t spi_writes;
+    /* Distributor disables being published or awaiting an LR owner. */
+    atomic_t dist_writes;
     int nr_spis; /* Number of SPIs */
     /*
      * Bitmap of allocated IRQs with the following index mapping:
@@ -238,7 +238,7 @@ struct vgic_cpu {
     bool lr_recheck;
     /* Protected by lock, including the final handoff to the guest. */
     bool lrs_live;
-    bool spi_rwp;              /* This owner holds one spi_writes reference. */
+    bool dist_rwp;              /* This owner holds one dist_writes reference. */
 
     /* This redistributor has a pending private IRQ disable. */
     bool rdist_rwp;

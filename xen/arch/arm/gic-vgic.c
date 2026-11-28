@@ -389,11 +389,11 @@ void vgic_sync_from_lrs(struct vcpu *v)
     v->arch.vgic.lr_recheck = false;
     v->arch.vgic.lrs_live = false;
     v->arch.vgic.rdist_rwp = false;
-    if ( v->arch.vgic.spi_rwp )
+    if ( v->arch.vgic.dist_rwp )
     {
-        v->arch.vgic.spi_rwp = false;
+        v->arch.vgic.dist_rwp = false;
         /* Publish the reconciled LR state before RWP can read as zero. */
-        (void)atomic_dec_return(&v->domain->arch.vgic.spi_writes);
+        (void)atomic_dec_return(&v->domain->arch.vgic.dist_writes);
     }
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
 }

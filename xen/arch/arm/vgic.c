@@ -644,7 +644,7 @@ void arch_move_irqs(struct vcpu *v)
     }
 }
 
-/* Called under the owner lock when disabling a resident interrupt. */
+/* Called under the LR owner lock for an individual or group disable. */
 static void vgic_disable_lr(struct vcpu *v, bool private)
 {
     ASSERT(spin_is_locked(&v->arch.vgic.lock));
@@ -659,10 +659,10 @@ static void vgic_disable_lr(struct vcpu *v, bool private)
 
     if ( private )
         v->arch.vgic.rdist_rwp = true;
-    else if ( !v->arch.vgic.spi_rwp )
+    else if ( !v->arch.vgic.dist_rwp )
     {
-        atomic_inc(&v->domain->arch.vgic.spi_writes);
-        v->arch.vgic.spi_rwp = true;
+        atomic_inc(&v->domain->arch.vgic.dist_writes);
+        v->arch.vgic.dist_rwp = true;
     }
 }
 
@@ -979,6 +979,7 @@ void vgic_set_dist_enabled(struct vcpu *v, bool enabled)
 {
     struct domain *d = v->domain;
     struct vcpu *target;
+    bool track_write = !enabled && d->arch.vgic.version == GIC_V3;
 
     vgic_lock(v);
     if ( d->arch.vgic.enabled == enabled )
@@ -986,23 +987,37 @@ void vgic_set_dist_enabled(struct vcpu *v, bool enabled)
         vgic_unlock(v);
         return;
     }
+    /* Hold RWP from publication until every live owner has been registered. */
+    if ( track_write )
+        (void)atomic_inc_return(&d->arch.vgic.dist_writes);
     write_atomic(&d->arch.vgic.enabled, enabled);
     vgic_unlock(v);
 
     for_each_vcpu ( d, target )
     {
         unsigned long flags;
-        bool inflight;
+        bool kick;
 
-        /* Pair with queue insertion so re-enable cannot miss an arrival. */
         spin_lock_irqsave(&target->arch.vgic.lock, flags);
-        inflight = !list_empty(&target->arch.vgic.inflight_irqs);
-        target->arch.vgic.lr_recheck = true;
+        if ( enabled )
+        {
+            /* Refill parked LRs before guest entry, including after a wake. */
+            target->arch.vgic.lr_recheck = true;
+            kick = !list_empty(&target->arch.vgic.inflight_irqs);
+        }
+        else
+        {
+            vgic_disable_lr(target, false);
+            kick = target->arch.vgic.lrs_live;
+        }
         spin_unlock_irqrestore(&target->arch.vgic.lock, flags);
 
-        if ( inflight && (enabled || target->is_running) )
+        if ( kick && target != current )
             vcpu_kick(target);
     }
+
+    if ( track_write )
+        (void)atomic_dec_return(&d->arch.vgic.dist_writes);
 }
 
 static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
