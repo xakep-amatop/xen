@@ -361,17 +361,6 @@ out:
     spin_unlock(&v->arch.vgic.lock);
 }
 
-void gic_clear_pending_irqs(struct vcpu *v)
-{
-    struct pending_irq *p, *t;
-
-    ASSERT(spin_is_locked(&v->arch.vgic.lock));
-
-    v->arch.lr_mask = 0;
-    list_for_each_entry_safe ( p, t, &v->arch.vgic.lr_pending, lr_queue )
-        gic_remove_from_lr_pending(v, p);
-}
-
 /**
  * vgic_vcpu_pending_irq() - determine if interrupts need to be injected
  * @vcpu: The vCPU on which to check for interrupts.

@@ -908,12 +908,33 @@ struct pending_irq *spi_to_pending(struct domain *d, unsigned int irq)
 void vgic_clear_pending_irqs(struct vcpu *v)
 {
     struct pending_irq *p, *t;
+    uint64_t lr_mask = 0;
     unsigned long flags;
 
     spin_lock_irqsave(&v->arch.vgic.lock, flags);
     list_for_each_entry_safe ( p, t, &v->arch.vgic.inflight_irqs, inflight )
+    {
+        if ( vgic_is_spi(v->domain, p->irq) )
+        {
+            /*
+             * Both GIC backends restore the saved LR contents. Keep the
+             * owner until it can examine that SPI before guest entry.
+             */
+            if ( test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
+            {
+                lr_mask |= BIT(p->lr, ULL);
+                v->arch.vgic.spi_recheck = true;
+                continue;
+            }
+
+            /* A parked mapped SPI can still be active on the host. */
+            if ( p->desc )
+                continue;
+        }
         list_del_init(&p->inflight);
-    gic_clear_pending_irqs(v);
+        gic_remove_from_lr_pending(v, p);
+    }
+    v->arch.lr_mask = lr_mask;
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
 }
 
