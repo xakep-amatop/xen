@@ -72,6 +72,7 @@ struct vgic_irq {
         struct {
             uint8_t targets;    /* GICv2 target VCPUs mask */
             uint8_t source;     /* GICv2 SGIs only */
+            uint8_t active_source; /* Sender of the active GICv2 SGI */
         };
         uint32_t mpidr;         /* GICv3 target VCPU */
     };
@@ -83,6 +84,7 @@ struct vgic_irq {
                                  * level and edge triggered IRQs.
                                  */
     bool active:1;              /* not used for LPIs */
+    bool lr_pending:1;          /* Last LR was populated with pending set */
     bool enabled:1;
     bool hw:1;                  /* Tied to HW IRQ */
     bool config:1;              /* Level or edge */

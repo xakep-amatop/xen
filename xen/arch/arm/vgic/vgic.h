@@ -64,7 +64,8 @@ void vgic_sync_hardware_irq(struct domain *d,
                             irq_desc_t *desc, struct vgic_irq *irq);
 
 void vgic_v2_fold_lr_state(struct vcpu *vcpu);
-void vgic_v2_populate_lr(struct vcpu *vcpu, struct vgic_irq *irq, int lr);
+void vgic_v2_populate_lr(struct vcpu *vcpu, struct vgic_irq *irq, int lr,
+                         bool allow_pending);
 void vgic_v2_set_underflow(struct vcpu *vcpu);
 void vgic_v2_enable(struct vcpu *vcpu);
 int vgic_v2_map_resources(struct domain *d);

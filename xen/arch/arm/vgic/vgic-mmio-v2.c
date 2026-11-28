@@ -28,7 +28,8 @@ static unsigned long vgic_mmio_read_v2_misc(struct vcpu *vcpu,
     switch ( addr & 0x0c )      /* filter for the 4 registers handled here */
     {
     case GICD_CTLR:
-        value = vcpu->domain->arch.vgic.enabled ? GICD_CTL_ENABLE : 0;
+        value = read_atomic(&vcpu->domain->arch.vgic.enabled) ?
+                GICD_CTL_ENABLE : 0;
         break;
     case GICD_TYPER:
         value = vcpu->domain->arch.vgic.nr_spis + VGIC_NR_PRIVATE_IRQS;
@@ -52,25 +53,20 @@ static void vgic_mmio_write_v2_misc(struct vcpu *vcpu,
                                     unsigned long val)
 {
     struct vgic_dist *dist = &vcpu->domain->arch.vgic;
-    bool enabled;
+    bool enable = val & GICD_CTL_ENABLE;
+    bool changed;
 
     switch ( addr & 0x0c )      /* filter for the 4 registers handled here */
     {
     case GICD_CTLR:
         domain_lock(vcpu->domain);
 
-        /*
-         * Store the new enabled state in our distributor structure.
-         * Work out whether it was disabled before and now got enabled,
-         * so that we signal all VCPUs to check for interrupts to be injected.
-         */
-        enabled = dist->enabled;
-        dist->enabled = val & GICD_CTL_ENABLE;
-        enabled = !enabled && dist->enabled;
+        changed = dist->enabled != enable;
+        write_atomic(&dist->enabled, enable);
 
         domain_unlock(vcpu->domain);
 
-        if ( enabled )
+        if ( changed )
             vgic_kick_vcpus(vcpu->domain);
 
         break;
@@ -176,7 +172,7 @@ static void vgic_mmio_write_target(struct vcpu *vcpu,
         else
             irq->target_vcpu = NULL;
 
-        spin_unlock_irqrestore(&irq->irq_lock, flags);
+        vgic_queue_irq_unlock(vcpu->domain, irq, flags);
         vgic_put_irq(vcpu->domain, irq);
     }
 }
