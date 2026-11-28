@@ -29,9 +29,10 @@ static bool is_banked_ppi(const struct vcpu *v, const struct pending_irq *p)
            v->domain->arch.vgic.version == GIC_V2;
 }
 
-void gic_sync_banked_ppi(struct vcpu *v, struct pending_irq *p)
+void gic_sync_banked_irq(struct vcpu *v, struct pending_irq *p)
 {
-    if ( is_banked_ppi(v, p) && !list_empty(&p->inflight) &&
+    if ( p->irq < NR_LOCAL_IRQS && v->domain->arch.vgic.version == GIC_V2 &&
+         !list_empty(&p->inflight) &&
          test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
     {
         ASSERT(v == current);
@@ -237,6 +238,7 @@ static void gic_update_one_lr(struct vcpu *v, int i)
     if ( is_v2_sgi(v, irq) )
     {
         uint8_t *sources = &v->arch.vgic.sgi_sources[irq];
+        bool enabled = test_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
 
         if ( !test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) || p->lr != i )
         {
@@ -245,8 +247,19 @@ static void gic_update_one_lr(struct vcpu *v, int i)
             clear_bit(i, &this_cpu(lr_mask));
             return;
         }
+        if ( lr_val.pending && !enabled )
+        {
+            /* Keep the pending sender in software until re-enable. */
+            *sources |= BIT(lr_val.virt.source, U);
+            set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+            lr_val.pending = false;
+            lr_val.virt.eoi = false;
+            gic_hw_ops->write_lr(i, &lr_val);
+        }
         if ( lr_val.active || lr_val.pending )
         {
+            bool eoi;
+
             /* Coalesce a repeat only while this sender is still pending. */
             if ( lr_val.pending )
                 *sources &= ~BIT(lr_val.virt.source, U);
@@ -254,10 +267,11 @@ static void gic_update_one_lr(struct vcpu *v, int i)
                 clear_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
             if ( lr_val.active )
                 set_bit(GIC_IRQ_GUEST_ACTIVE, &p->status);
-            if ( *sources && !lr_val.virt.eoi )
+            /* Refill after EOI only if another sender can be delivered. */
+            eoi = enabled && *sources;
+            if ( lr_val.virt.eoi != eoi )
             {
-                /* One LR has one source. Refill it after deactivation. */
-                lr_val.virt.eoi = true;
+                lr_val.virt.eoi = eoi;
                 gic_hw_ops->write_lr(i, &lr_val);
             }
             return;

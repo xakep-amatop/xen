@@ -684,7 +684,7 @@ void vgic_disable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
         clear_bit(GIC_IRQ_GUEST_ENABLED, &p->status);
         gic_remove_from_lr_pending(v_target, p);
         if ( !n )
-            gic_sync_banked_ppi(v_target, p);
+            gic_sync_banked_irq(v_target, p);
         else if ( !list_empty(&p->inflight) &&
              test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status) )
         {
@@ -752,7 +752,7 @@ void vgic_enable_irqs(struct vcpu *v, uint32_t r, unsigned int n)
             else if ( n )
                 vgic_spi_update_needed(v_target, false);
             else
-                gic_sync_banked_ppi(v_target, p);
+                gic_sync_banked_irq(v_target, p);
 
             /* A blocked owner's saved LR can itself hold the pending bit. */
             kick = n && v_target != current;
