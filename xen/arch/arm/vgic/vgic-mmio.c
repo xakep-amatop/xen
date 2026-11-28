@@ -119,6 +119,7 @@ void vgic_mmio_write_cenable(struct vcpu *vcpu,
     for_each_set_bit ( i, val )
     {
         struct vgic_irq *irq;
+        struct vcpu *owner;
         unsigned long flags;
         irq_desc_t *desc;
 
@@ -133,6 +134,7 @@ void vgic_mmio_write_cenable(struct vcpu *vcpu,
         }
 
         irq->enabled = false;
+        owner = irq->vcpu;
 
         if ( irq->hw )
         {
@@ -148,6 +150,9 @@ void vgic_mmio_write_cenable(struct vcpu *vcpu,
             desc = NULL;
 
         spin_unlock_irqrestore(&irq->irq_lock, flags);
+
+        if ( owner && owner != current )
+            vcpu_kick(owner);
 
         if ( desc )
             vgic_sync_hardware_irq(vcpu->domain, desc, irq);
