@@ -277,8 +277,8 @@ struct vgic_ops {
     void (*domain_free)(struct domain *d);
     /* vGIC sysreg/cpregs emulate */
     bool (*emulate_reg)(struct cpu_user_regs *regs, union hsr hsr);
-    /* lookup the struct pending_irq for a given LPI interrupt */
-    struct pending_irq *(*lpi_to_pending)(struct domain *d, unsigned int vlpi);
+    /* Look up an LPI while holding its vCPU's queue lock with IRQs disabled. */
+    struct pending_irq *(*lpi_to_pending)(struct vcpu *v, unsigned int vlpi);
 };
 
 /* Number of ranks of interrupt registers for a domain */
@@ -376,6 +376,10 @@ int vgic_v3_init(struct domain *d, unsigned int *mmio_count);
 extern bool vgic_to_sgi(struct vcpu *v, register_t sgir,
                         enum gic_sgi_mode irqmode, int virq,
                         const struct sgi_target *target);
+#ifdef CONFIG_HAS_ITS
+int vgic_move_lpi(struct vcpu *old, struct vcpu *new, struct pending_irq *p,
+                  bool quiesced);
+#endif
 void vgic_migrate_irq(struct vgic_irq_rank *rank, struct vcpu *new,
                       unsigned int irq);
 

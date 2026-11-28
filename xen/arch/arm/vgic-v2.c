@@ -714,7 +714,7 @@ static void vgic_v2_domain_free(struct domain *d)
     /* Nothing to be cleanup for this driver */
 }
 
-static struct pending_irq *noreturn vgic_v2_lpi_to_pending(struct domain *d,
+static struct pending_irq *noreturn vgic_v2_lpi_to_pending(struct vcpu *v,
                                                            unsigned int vlpi)
 {
     /* Dummy function, no LPIs on a VGICv2. */

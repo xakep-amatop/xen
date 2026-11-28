@@ -479,8 +479,11 @@ out:
 }
 
 /*
- * Clear the pending instance, keeping an active instance for guest EOI.
- * Return true if a queued or LR-pending instance was removed without EOI.
+ * Detach pending state from the queue and LR. For SGIs, PPIs and SPIs an
+ * active instance stays in its LR until EOI, and the function returns false.
+ * An LPI has only a pending bit in the Redistributor. Its old CPU interface
+ * retains the active priority until EOI even if its LR has been withdrawn.
+ * Return true if an undelivered instance was removed and can be requeued.
  */
 bool gic_clear_pending_irq(struct vcpu *v, struct pending_irq *p)
 {
@@ -504,7 +507,7 @@ bool gic_clear_pending_irq(struct vcpu *v, struct pending_irq *p)
 
             gic_hw_ops->read_lr(v, slot, &lr);
             ASSERT((!lr.active && !lr.pending) || lr.virq == p->irq);
-            if ( lr.active )
+            if ( lr.active && !is_lpi(p->irq) )
             {
                 if ( lr.pending || (!lr.hw_status && lr.virt.eoi) )
                 {

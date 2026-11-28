@@ -715,6 +715,63 @@ static void vgic_queue_irq(struct vcpu *v, struct pending_irq *p)
     list_add_tail(&p->inflight, &v->arch.vgic.inflight_irqs);
 }
 
+#ifdef CONFIG_HAS_ITS
+/*
+ * MOVI holds lpi_route_lock to exclude new injections during this handoff.
+ * Quiesce a live remote CPU interface before retrieving or forwarding an LPI.
+ */
+int vgic_move_lpi(struct vcpu *old, struct vcpu *new, struct pending_irq *p,
+                  bool quiesced)
+{
+    struct vcpu *first, *second;
+    bool pending;
+    int rc = 0;
+
+    ASSERT(old->domain == new->domain && is_lpi(p->irq) && !p->desc);
+    ASSERT(spin_is_locked(&old->domain->arch.vgic.lpi_route_lock));
+    ASSERT(!local_irq_is_enabled());
+
+    if ( old == new )
+        return 0;
+
+    first = old->vcpu_id < new->vcpu_id ? old : new;
+    second = first == old ? new : old;
+    spin_lock(&first->arch.vgic.lock);
+    spin_lock(&second->arch.vgic.lock);
+
+    ASSERT(p->lpi_vcpu_id == old->vcpu_id);
+    if ( !quiesced &&
+         ((old != current && test_bit(GIC_IRQ_GUEST_VISIBLE, &p->status)) ||
+          (new != current && new->arch.vgic.lrs_live &&
+           !list_empty(&p->inflight))) )
+    {
+        rc = -EAGAIN;
+        goto out;
+    }
+
+    pending = gic_clear_pending_irq(old, p);
+    write_atomic(&p->lpi_vcpu_id, new->vcpu_id);
+
+    /* Check for a stale LR for this INTID on its new owner at next fill. */
+    set_bit(GIC_IRQ_GUEST_PRISTINE_LPI, &p->status);
+
+    /* MOVI may discard pending state if the destination RD has LPIs disabled. */
+    if ( pending && (new->arch.vgic.flags & VGIC_V3_LPIS_ENABLED) )
+    {
+        /* Keep the one pending bit even while the LPI is individually masked. */
+        set_bit(GIC_IRQ_GUEST_QUEUED, &p->status);
+        vgic_queue_irq(new, p);
+        rc = test_bit(GIC_IRQ_GUEST_ENABLED, &p->status) &&
+             read_atomic(&new->domain->arch.vgic.enabled);
+    }
+
+ out:
+    spin_unlock(&second->arch.vgic.lock);
+    spin_unlock(&first->arch.vgic.lock);
+    return rc;
+}
+#endif
+
 /* The route lock spans the handoff between the two queue locks. */
 static struct vcpu *vgic_move_spi_owner(struct vgic_irq_rank *rank,
                                        struct pending_irq *p,
@@ -1195,8 +1252,8 @@ bool vgic_to_sgi(struct vcpu *v, register_t sgir, enum gic_sgi_mode irqmode,
 /*
  * Returns the pointer to the struct pending_irq belonging to the given
  * interrupt.
- * This can return NULL if called for an LPI which has been unmapped
- * meanwhile.
+ * For LPIs, hold the vCPU's vGIC lock with IRQs disabled. An unmapped
+ * LPI or an LPI owned by another vCPU returns NULL.
  * This must not be called for an eSPI when CONFIG_GICV3_ESPI is disabled.
  */
 struct pending_irq *irq_to_pending(struct vcpu *v, unsigned int irq)
@@ -1207,7 +1264,7 @@ struct pending_irq *irq_to_pending(struct vcpu *v, unsigned int irq)
     if ( irq < 32 )
         n = &v->arch.vgic.pending_irqs[irq];
     else if ( is_lpi(irq) )
-        n = v->domain->arch.vgic.handler->lpi_to_pending(v->domain, irq);
+        n = v->domain->arch.vgic.handler->lpi_to_pending(v, irq);
     else
         n = spi_to_pending(v->domain, irq);
     return n;

@@ -1901,17 +1901,22 @@ static void vgic_v3_domain_free(struct domain *d)
  * Looks up a virtual LPI number in our tree of mapped LPIs. This will return
  * the corresponding struct pending_irq, which we also use to store the
  * enabled and pending bit plus the priority.
- * Returns NULL if an LPI cannot be found (or no LPIs are supported).
+ * The caller's vCPU lock stabilizes a matching binding until it is released.
  */
-static struct pending_irq *vgic_v3_lpi_to_pending(struct domain *d,
+static struct pending_irq *vgic_v3_lpi_to_pending(struct vcpu *v,
                                                   unsigned int lpi)
 {
+    struct vgic_dist *dist = &v->domain->arch.vgic;
     struct pending_irq *pirq;
-    unsigned long flags;
 
-    read_lock_irqsave(&d->arch.vgic.pend_lpi_tree_lock, flags);
-    pirq = radix_tree_lookup(&d->arch.vgic.pend_lpi_tree, lpi);
-    read_unlock_irqrestore(&d->arch.vgic.pend_lpi_tree_lock, flags);
+    ASSERT(spin_is_locked(&v->arch.vgic.lock));
+    ASSERT(!local_irq_is_enabled());
+    read_lock(&dist->pend_lpi_tree_lock);
+    pirq = radix_tree_lookup(&dist->pend_lpi_tree, lpi);
+    /* An old LR may refer to an INTID now bound to a different owner. */
+    if ( pirq && read_atomic(&pirq->lpi_vcpu_id) != v->vcpu_id )
+        pirq = NULL;
+    read_unlock(&dist->pend_lpi_tree_lock);
 
     return pirq;
 }

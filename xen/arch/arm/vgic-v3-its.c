@@ -14,8 +14,9 @@
  * its->vcmd_lock                        (protects the command queue)
  *     its->its_lock                     (protects the translation tables)
  *         d->its_devices_lock           (protects the device RB tree)
- *             v->vgic.lock              (protects the struct pending_irq)
- *                 d->pend_lpi_tree_lock (protects the radix tree)
+ *             d->lpi_route_lock          (serializes routing and injection)
+ *                 v->vgic.lock          (protects the struct pending_irq)
+ *                     d->pend_lpi_tree_lock (protects the radix tree)
  */
 
 #include <xen/bitops.h>
@@ -28,6 +29,7 @@
 #include <xen/irq.h>
 #include <xen/sched.h>
 #include <xen/sizes.h>
+#include <xen/tasklet.h>
 #include <asm/current.h>
 #include <asm/mmio.h>
 #include <asm/gic_v3_defs.h>
@@ -50,6 +52,10 @@ struct virt_its {
     spinlock_t vcmd_lock;       /* Protects the virtual command buffer, which */
     uint64_t cwriter;           /* consists of CWRITER and CREADR and those   */
     uint64_t creadr;            /* shadow variables cwriter and creadr. */
+    struct tasklet movi_tasklet;
+    /* While movi_src is set, this command owns the slot at CREADR. */
+    struct vcpu *movi_src, *movi_dst;
+    uint64_t movi_cmd[4];
     /* Protects the rest of this structure, including the ITS tables. */
     spinlock_t its_lock;
     uint64_t cbaser;
@@ -847,67 +853,57 @@ static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
     uint32_t devid = its_cmd_get_deviceid(cmdptr);
     uint32_t eventid = its_cmd_get_id(cmdptr);
     uint16_t collid = its_cmd_get_collection(cmdptr);
-    unsigned long flags;
-    struct pending_irq *p;
-    struct vcpu *ovcpu, *nvcpu;
+    struct vcpu *src, *dst;
     struct vits_itte *entry;
+    struct pending_irq *p;
+    unsigned long flags;
     uint32_t vlpi;
-    int ret = -1;
+    int ret = -ENOENT;
 
+    ASSERT(spin_is_locked(&its->vcmd_lock));
     spin_lock(&its->its_lock);
-    /* Check for a mapped LPI and get the LPI number. */
     entry = its_map_itte(its, devid, eventid);
     if ( !entry )
         goto out_unlock;
-    if ( !its_resolve_itte(its, *entry, &ovcpu, &vlpi) )
+    if ( !its_resolve_itte(its, *entry, &src, &vlpi) || !is_lpi(vlpi) )
         goto out_put;
 
-    if ( vlpi == INVALID_LPI )
+    dst = get_vcpu_from_collection(its, collid);
+    if ( !dst )
         goto out_put;
-
-    /* Check the new collection ID and get the new VCPU pointer */
-    nvcpu = get_vcpu_from_collection(its, collid);
-    if ( !nvcpu )
-        goto out_put;
-
     p = gicv3_its_get_event_pending_irq(its->d, its->doorbell_address,
                                         devid, eventid);
-    if ( unlikely(!p) )
+    if ( !p || p->irq != vlpi )
         goto out_put;
 
-    its_store_itte(entry, collid, vlpi);
-
-    /*
-     * TODO: This relies on the VCPU being correct in the ITS tables.
-     * This can be fixed by either using a per-IRQ lock or by using
-     * the VCPU ID from the pending_irq instead.
-     */
     spin_lock_irqsave(&its->d->arch.vgic.lpi_route_lock, flags);
-    spin_lock(&ovcpu->arch.vgic.lock);
-
-    /* Update our cached vcpu_id in the pending_irq. */
-    write_atomic(&p->lpi_vcpu_id, nvcpu->vcpu_id);
-
-    spin_unlock(&ovcpu->arch.vgic.lock);
+    src = domain_vcpu(its->d, p->lpi_vcpu_id);
+    /* Recheck the guest tables before using the saved CPU interfaces. */
+    if ( src && (!its->movi_src ||
+                 (src == its->movi_src && dst == its->movi_dst)) )
+    {
+        ret = vgic_move_lpi(src, dst, p, its->movi_src != NULL);
+        if ( ret >= 0 )
+            its_store_itte(entry, collid, vlpi);
+        else if ( ret == -EAGAIN )
+        {
+            its->movi_src = src;
+            its->movi_dst = dst;
+            memcpy(its->movi_cmd, cmdptr, sizeof(its->movi_cmd));
+            tasklet_schedule(&its->movi_tasklet);
+        }
+    }
     spin_unlock_irqrestore(&its->d->arch.vgic.lpi_route_lock, flags);
 
-    /*
-     * TODO: Investigate if and how to migrate an already pending LPI. This
-     * is not really critical, as these benign races happen in hardware too
-     * (an affinity change may come too late for a just fired IRQ), but may
-     * simplify the code if we can keep the IRQ's associated VCPU in sync,
-     * so that we don't have to deal with special cases anymore.
-     * Migrating those LPIs is not easy to do at the moment anyway, but should
-     * become easier with the introduction of a per-IRQ lock.
-     */
-
-    ret = 0;
-
-out_put:
+ out_put:
     its_unmap_table_entry(entry);
-out_unlock:
+ out_unlock:
     spin_unlock(&its->its_lock);
-
+    if ( ret > 0 )
+    {
+        vcpu_kick(dst);
+        ret = 0;
+    }
     return ret;
 }
 
@@ -945,6 +941,19 @@ static void dump_its_command(uint64_t *command)
              command[0], command[1], command[2], command[3]);
 }
 
+static void its_finish_command(struct virt_its *its, uint64_t *command, int ret)
+{
+    /* Publish the new read pointer after the command has taken effect. */
+    smp_wmb();
+    write_u64_atomic(&its->creadr, (its->creadr + ITS_CMD_SIZE) %
+                     ITS_CMD_BUFFER_SIZE(its->cbaser));
+    if ( ret )
+    {
+        gdprintk(XENLOG_WARNING, "vGITS: ITS command error %d\n", ret);
+        dump_its_command(command);
+    }
+}
+
 /*
  * Must be called with the vcmd_lock held.
  * TODO: Investigate whether we can be smarter here and don't need to hold
@@ -960,7 +969,7 @@ static int vgic_its_handle_cmds(struct domain *d, struct virt_its *its)
     if ( its->cwriter >= ITS_CMD_BUFFER_SIZE(its->cbaser) )
         return -1;
 
-    while ( its->creadr != its->cwriter )
+    while ( !its->movi_src && its->creadr != its->cwriter )
     {
         int ret;
 
@@ -1001,9 +1010,11 @@ static int vgic_its_handle_cmds(struct domain *d, struct virt_its *its)
             break;
         case GITS_CMD_MOVI:
             ret = its_handle_movi(its, command);
+            if ( ret == -EAGAIN )
+                return 0;
             break;
         case GITS_CMD_SYNC:
-            /* We handle ITS commands synchronously, so we ignore SYNC. */
+            /* All earlier commands have completed before reaching SYNC. */
             break;
         default:
             gdprintk(XENLOG_WARNING, "vGITS: unhandled ITS command\n");
@@ -1011,19 +1022,39 @@ static int vgic_its_handle_cmds(struct domain *d, struct virt_its *its)
             break;
         }
 
-        write_u64_atomic(&its->creadr, (its->creadr + ITS_CMD_SIZE) %
-                         ITS_CMD_BUFFER_SIZE(its->cbaser));
-
-        if ( ret )
-        {
-            gdprintk(XENLOG_WARNING,
-                     "vGITS: ITS command error %d while handling command\n",
-                     ret);
-            dump_its_command(command);
-        }
+        its_finish_command(its, command, ret);
     }
 
     return 0;
+}
+
+/*
+ * A guest vCPU cannot wait for another CPU interface with vcmd_lock held.
+ * Run on the idle vCPU so even the vCPU that rang the doorbell can be paused.
+ * Other doorbells may extend the queue while this MOVI remains at its head.
+ */
+static void cf_check its_finish_movi(void *data)
+{
+    struct virt_its *its = data;
+    struct vcpu *src = its->movi_src, *dst = its->movi_dst;
+    int ret;
+
+    vcpu_pause(src);
+    vcpu_pause(dst);
+    spin_lock(&its->vcmd_lock);
+    ret = its_handle_movi(its, its->movi_cmd);
+    ASSERT(ret != -EAGAIN);
+    its_finish_command(its, its->movi_cmd, ret);
+    its->movi_src = NULL;
+    spin_unlock(&its->vcmd_lock);
+    vcpu_unpause(dst);
+    vcpu_unpause(src);
+
+    spin_lock(&its->vcmd_lock);
+    if ( !its->d->is_dying && its->enabled &&
+         vgic_its_handle_cmds(its->d, its) )
+        gdprintk(XENLOG_WARNING, "error handling ITS commands\n");
+    spin_unlock(&its->vcmd_lock);
 }
 
 /*****************************
@@ -1054,7 +1085,7 @@ static int vgic_v3_its_mmio_read(struct vcpu *v, mmio_info_t *info,
         have_cmd_lock = spin_trylock(&its->vcmd_lock);
         reg = its->enabled ? GITS_CTLR_ENABLE : 0;
 
-        if ( have_cmd_lock && its->cwriter == its->creadr )
+        if ( have_cmd_lock && !its->movi_src && its->cwriter == its->creadr )
             reg |= GITS_CTLR_QUIESCENT;
 
         if ( have_cmd_lock )
@@ -1299,6 +1330,11 @@ static int vgic_v3_its_mmio_write(struct vcpu *v, mmio_info_t *info,
          * the ITS while commands are still processed.
          */
         spin_lock(&its->vcmd_lock);
+        if ( its->movi_src && !(r & GITS_CTLR_ENABLE) )
+        {
+            spin_unlock(&its->vcmd_lock);
+            return -ERESTART;
+        }
         spin_lock(&its->its_lock);
         ctlr = its->enabled ? GITS_CTLR_ENABLE : 0;
         reg32 = ctlr;
@@ -1536,6 +1572,7 @@ static int vgic_v3_its_init_virtual(struct domain *d, paddr_t guest_addr,
     its->devid_bits = devid_bits;
     its->evid_bits = evid_bits;
     spin_lock_init(&its->vcmd_lock);
+    tasklet_init(&its->movi_tasklet, its_finish_movi, its);
     spin_lock_init(&its->its_lock);
 
     register_mmio_handler(d, &vgic_its_mmio_handler, guest_addr, SZ_64K, its);
@@ -1615,6 +1652,16 @@ int vgic_v3_its_init_domain(struct domain *d)
     }
 
     return 0;
+}
+
+void vgic_v3_its_stop(struct domain *d)
+{
+    struct virt_its *its;
+
+    if ( list_head_is_null(&d->arch.vgic.vits_list) )
+        return;
+    list_for_each_entry ( its, &d->arch.vgic.vits_list, vits_list )
+        tasklet_kill(&its->movi_tasklet);
 }
 
 void vgic_v3_its_free_domain(struct domain *d)

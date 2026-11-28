@@ -20,6 +20,7 @@
 #include <asm/current.h>
 #include <asm/event.h>
 #include <asm/gic.h>
+#include <asm/gic_v3_its.h>
 #include <asm/guest_atomics.h>
 #include <asm/irq.h>
 #include <asm/p2m.h>
@@ -789,6 +790,7 @@ int arch_domain_teardown(struct domain *d)
 
     case PROG_none:
         BUILD_BUG_ON(PROG_none != 0);
+        vgic_v3_its_stop(d);
 
     PROGRESS(tee):
         ret = tee_domain_teardown(d);
