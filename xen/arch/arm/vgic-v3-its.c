@@ -60,6 +60,7 @@ struct virt_its {
     spinlock_t its_lock;
     uint64_t cbaser;
     uint64_t baser_dev, baser_coll;     /* BASER0 and BASER1 for the guest */
+    struct list_head mapped_lpis;
     unsigned int max_collections;
     unsigned int max_devices;
     /* changing "enabled" requires to hold *both* the vcmd_lock and its_lock */
@@ -303,24 +304,34 @@ static uint64_t its_cmd_mask_field(uint64_t *its_cmd, unsigned int word,
 
 /* The ITS lock stabilizes this event mapping against MOVI and DISCARD. */
 static struct pending_irq *its_lookup_event(struct virt_its *its, uint32_t devid,
-                                            uint32_t eventid, struct vcpu **owner)
+                                            uint32_t eventid)
 {
     struct pending_irq *p;
+    struct vcpu *vcpu;
     uint32_t vlpi;
 
     ASSERT(spin_is_locked(&its->its_lock));
 
-    if ( !read_itte(its, devid, eventid, owner, &vlpi) || !is_lpi(vlpi) )
+    if ( !read_itte(its, devid, eventid, &vcpu, &vlpi) || !is_lpi(vlpi) )
         return NULL;
 
     p = gicv3_its_get_event_pending_irq(its->d, its->doorbell_address,
                                         devid, eventid);
-    if ( !p || p->irq != vlpi )
-        return NULL;
+    return p && p->irq == vlpi ? p : NULL;
+}
 
-    /* Guest tables identify the mapping; Xen owns the queue location. */
-    *owner = domain_vcpu(its->d, p->lpi_vcpu_id);
-    return *owner ? p : NULL;
+/* Another virtual ITS can move this event between lookup and queue access. */
+static struct vcpu *its_lock_lpi_owner(struct domain *d, struct pending_irq *p,
+                                       unsigned long *flags)
+{
+    struct vcpu *v;
+
+    spin_lock_irqsave(&d->arch.vgic.lpi_route_lock, *flags);
+    v = domain_vcpu(d, p->lpi_vcpu_id);
+    ASSERT(v);
+    spin_lock(&v->arch.vgic.lock);
+    spin_unlock(&d->arch.vgic.lpi_route_lock);
+    return v;
 }
 
 static int its_handle_int(struct virt_its *its, uint64_t *cmdptr)
@@ -328,11 +339,10 @@ static int its_handle_int(struct virt_its *its, uint64_t *cmdptr)
     uint32_t devid = its_cmd_get_deviceid(cmdptr);
     uint32_t eventid = its_cmd_get_id(cmdptr);
     struct pending_irq *p;
-    struct vcpu *vcpu;
     uint32_t vlpi;
 
     spin_lock(&its->its_lock);
-    p = its_lookup_event(its, devid, eventid, &vcpu);
+    p = its_lookup_event(its, devid, eventid);
     vlpi = p ? p->irq : INVALID_LPI;
     spin_unlock(&its->its_lock);
     if ( vlpi == INVALID_LPI )
@@ -346,6 +356,8 @@ static int its_handle_mapc(struct virt_its *its, uint64_t *cmdptr)
 {
     uint32_t collid = its_cmd_get_collection(cmdptr);
     uint64_t rdbase = its_cmd_mask_field(cmdptr, 2, 16, 44);
+    bool valid = its_cmd_get_validbit(cmdptr);
+    struct vits_lpi *lpi;
     int ret;
 
     if ( collid >= its->max_collections )
@@ -356,10 +368,17 @@ static int its_handle_mapc(struct virt_its *its, uint64_t *cmdptr)
 
     spin_lock(&its->its_lock);
 
-    if ( its_cmd_get_validbit(cmdptr) )
-        ret = its_set_collection(its, collid, rdbase);
-    else
-        ret = its_set_collection(its, collid, UNMAPPED_COLLECTION);
+    ret = its_set_collection(its, collid, valid ? rdbase : UNMAPPED_COLLECTION);
+    if ( !ret )
+    {
+        /*
+         * MAPC changes where future translations go. MOVALL will collect
+         * pending state from the previous Redistributor after SYNC.
+         */
+        list_for_each_entry ( lpi, &its->mapped_lpis, entry )
+            if ( lpi->collection == collid )
+                write_atomic(&lpi->target, valid ? rdbase : INVALID_VCPU_ID);
+    }
 
     spin_unlock(&its->its_lock);
 
@@ -379,11 +398,11 @@ static int its_handle_clear(struct virt_its *its, uint64_t *cmdptr)
 
     spin_lock(&its->its_lock);
 
-    p = its_lookup_event(its, devid, eventid, &vcpu);
+    p = its_lookup_event(its, devid, eventid);
     if ( !p )
         goto out_unlock;
 
-    spin_lock_irqsave(&vcpu->arch.vgic.lock, flags);
+    vcpu = its_lock_lpi_owner(its->d, p, &flags);
 
     /*
      * If the LPI is already visible on the guest, it is too late to
@@ -486,11 +505,11 @@ static int its_handle_inv(struct virt_its *its, uint64_t *cmdptr)
 
     spin_lock(&its->its_lock);
 
-    p = its_lookup_event(its, devid, eventid, &vcpu);
+    p = its_lookup_event(its, devid, eventid);
     if ( !p )
         goto out_unlock_its;
 
-    spin_lock_irqsave(&vcpu->arch.vgic.lock, flags);
+    vcpu = its_lock_lpi_owner(its->d, p, &flags);
 
     /* Read the property table and update our cached status. */
     if ( update_lpi_property(d, p) )
@@ -518,9 +537,10 @@ out_unlock_its:
 static int its_handle_invall(struct virt_its *its, uint64_t *cmdptr)
 {
     uint32_t collid = its_cmd_get_collection(cmdptr);
-    struct vcpu *vcpu;
+    struct vgic_dist *dist = &its->d->arch.vgic;
+    struct vcpu *target;
     struct pending_irq *pirqs[16];
-    uint64_t vlpi = 0;          /* 64-bit to catch overflows */
+    unsigned long next = LPI_OFFSET;
     unsigned int nr_lpis, i;
     unsigned long flags;
     int ret = 0;
@@ -544,47 +564,40 @@ static int its_handle_invall(struct virt_its *its, uint64_t *cmdptr)
         return 0;
 
     spin_lock(&its->its_lock);
-    vcpu = get_vcpu_from_collection(its, collid);
+    target = get_vcpu_from_collection(its, collid);
     spin_unlock(&its->its_lock);
 
-    if ( !vcpu )
+    if ( !target )
         return -ENOENT;
-
-    spin_lock_irqsave(&vcpu->arch.vgic.lock, flags);
-    read_lock(&its->d->arch.vgic.pend_lpi_tree_lock);
 
     do
     {
-        int err;
+        /* DISCARD cannot free this batch while we hold the route lock. */
+        spin_lock_irqsave(&dist->lpi_route_lock, flags);
+        nr_lpis = vgic_get_lpi_batch(dist, pirqs, ARRAY_SIZE(pirqs), &next);
 
-        nr_lpis = radix_tree_gang_lookup(&its->d->arch.vgic.pend_lpi_tree,
-                                         (void **)pirqs, vlpi,
-                                         ARRAY_SIZE(pirqs));
-
-        for ( i = 0; i < nr_lpis; i++ )
+        for ( i = 0; i < nr_lpis; ++i )
         {
-            /* We only care about LPIs on our VCPU. */
-            if ( read_atomic(&pirqs[i]->lpi_vcpu_id) != vcpu->vcpu_id )
+            struct pending_irq *p = pirqs[i];
+            struct vcpu *owner;
+            int err;
+
+            if ( read_atomic(&vits_lpi(p)->target) != target->vcpu_id )
                 continue;
 
-            vlpi = pirqs[i]->irq;
-            /* If that fails for a single LPI, carry on to handle the rest. */
-            err = update_lpi_property(its->d, pirqs[i]);
+            /* MAPC can change the target before MOVALL moves the queue. */
+            owner = domain_vcpu(its->d, p->lpi_vcpu_id);
+            ASSERT(owner);
+            spin_lock(&owner->arch.vgic.lock);
+            err = update_lpi_property(its->d, p);
             if ( !err )
-                update_lpi_vgic_status(vcpu, pirqs[i]);
+                update_lpi_vgic_status(owner, p);
             else
                 ret = err;
+            spin_unlock(&owner->arch.vgic.lock);
         }
-    /*
-     * Loop over the next gang of pending_irqs until we reached the end of
-     * a (fully populated) tree or the lookup function returns less LPIs than
-     * it has been asked for.
-     */
-    } while ( (++vlpi < its->d->arch.vgic.nr_lpis) &&
-              (nr_lpis == ARRAY_SIZE(pirqs)) );
-
-    read_unlock(&its->d->arch.vgic.pend_lpi_tree_lock);
-    spin_unlock_irqrestore(&vcpu->arch.vgic.lock, flags);
+        spin_unlock_irqrestore(&dist->lpi_route_lock, flags);
+    } while ( nr_lpis == ARRAY_SIZE(pirqs) );
 
     return ret;
 }
@@ -612,6 +625,7 @@ static int its_discard_event(struct virt_its *its,
         return -ENOENT;
 
     vlpi = p->irq;
+    list_del(&vits_lpi(p)->entry);
 
     /*
      * Stop new lookups before draining the vCPU queues. The slot is reset
@@ -810,6 +824,9 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
         goto out_remove_host_entry;
 
     pirq->lpi_vcpu_id = vcpu->vcpu_id;
+    vits_lpi(pirq)->collection = collid;
+    vits_lpi(pirq)->target = vcpu->vcpu_id;
+
     /*
      * Mark this LPI as new, so any older (now unmapped) LPI in any LR
      * can be easily recognised as such.
@@ -827,6 +844,7 @@ static int its_handle_mapti(struct virt_its *its, uint64_t *cmdptr)
     if ( !ret )
     {
         spin_lock(&its->its_lock);
+        list_add(&vits_lpi(pirq)->entry, &its->mapped_lpis);
         its_store_itte(entry, collid, intid);
         spin_unlock(&its->its_lock);
         goto out;
@@ -884,7 +902,11 @@ static int its_handle_movi(struct virt_its *its, uint64_t *cmdptr)
     {
         ret = vgic_move_lpi(src, dst, p, its->movi_src != NULL);
         if ( ret >= 0 )
+        {
+            vits_lpi(p)->collection = collid;
+            write_atomic(&vits_lpi(p)->target, dst->vcpu_id);
             its_store_itte(entry, collid, vlpi);
+        }
         else if ( ret == -EAGAIN )
         {
             its->movi_src = src;
@@ -1574,6 +1596,7 @@ static int vgic_v3_its_init_virtual(struct domain *d, paddr_t guest_addr,
     spin_lock_init(&its->vcmd_lock);
     tasklet_init(&its->movi_tasklet, its_finish_movi, its);
     spin_lock_init(&its->its_lock);
+    INIT_LIST_HEAD(&its->mapped_lpis);
 
     register_mmio_handler(d, &vgic_its_mmio_handler, guest_addr, SZ_64K, its);
 

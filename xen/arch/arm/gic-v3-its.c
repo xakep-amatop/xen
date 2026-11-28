@@ -64,7 +64,7 @@ struct its_device {
     struct tasklet drain;
     struct rcu_head rcu;
     uint32_t *host_lpi_blocks;          /* Which LPIs are used on the host */
-    struct pending_irq *pend_irqs;      /* One struct per event */
+    struct vits_lpi *lpis;              /* One entry per event */
 };
 
 struct its_quirk {
@@ -698,7 +698,7 @@ static void cf_check free_its_device(struct rcu_head *head)
     for ( i = 0; i < dev->nr_lpi_blocks; i++ )
         gicv3_free_host_lpi_block(dev->host_lpi_blocks[i]);
     free_xenheap_pages(dev->itt_addr, dev->itt_order);
-    xfree(dev->pend_irqs);
+    xfree(dev->lpis);
     xfree(dev->host_lpi_blocks);
     xfree(dev);
 }
@@ -958,8 +958,8 @@ retry:
      * See the mailing list discussion for some background:
      * https://lists.xen.org/archives/html/xen-devel/2017-03/msg03645.html
      */
-    dev->pend_irqs = xzalloc_array(struct pending_irq, nr_events);
-    if ( !dev->pend_irqs )
+    dev->lpis = xzalloc_array(struct vits_lpi, nr_events);
+    if ( !dev->lpis )
         goto out_unlock;
 
     dev->host_lpi_blocks = xzalloc_array(uint32_t, nr_events);
@@ -1015,7 +1015,7 @@ out_unlock:
 
     if ( dev )
     {
-        xfree(dev->pend_irqs);
+        xfree(dev->lpis);
         xfree(dev->host_lpi_blocks);
     }
     if ( itt_addr )
@@ -1066,7 +1066,7 @@ static struct pending_irq *get_event_pending_irq(struct domain *d,
     dev = get_its_device(d, vdoorbell_address, vdevid);
     if ( dev && eventid < dev->eventids )
     {
-        pirq = &dev->pend_irqs[eventid];
+        pirq = &dev->lpis[eventid].pending;
         if ( host_lpi )
             *host_lpi = dev->host_lpi_blocks[eventid / LPI_BLOCK] +
                         (eventid % LPI_BLOCK);

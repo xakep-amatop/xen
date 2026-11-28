@@ -88,7 +88,7 @@ struct pending_irq
     uint8_t lr;
     uint8_t priority;
     uint8_t lpi_priority;       /* Caches the priority if this is an LPI. */
-    uint8_t lpi_vcpu_id;        /* The route and queue owner for an LPI. */
+    uint8_t lpi_vcpu_id;        /* The vCPU whose queue owns this LPI. */
     /* inflight is used to append instances of pending_irq to
      * vgic.inflight_irqs */
     struct list_head inflight;
@@ -99,6 +99,22 @@ struct pending_irq
      * vgic lock is not going to be enough. */
     struct list_head lr_queue;
 };
+
+#ifdef CONFIG_HAS_ITS
+/* One entry per device event, allocated with the Xen ITS device. */
+struct vits_lpi
+{
+    struct pending_irq pending;
+    struct list_head entry;   /* Linked on the vITS while mapped. */
+    uint16_t collection;
+    uint8_t target;           /* MAPC route for new requests. */
+};
+
+static inline struct vits_lpi *vits_lpi(struct pending_irq *p)
+{
+    return container_of(p, struct vits_lpi, pending);
+}
+#endif
 
 #define NR_INTERRUPT_PER_RANK   32
 #define INTERRUPT_RANK_MASK (NR_INTERRUPT_PER_RANK - 1)
@@ -379,6 +395,9 @@ extern bool vgic_to_sgi(struct vcpu *v, register_t sgir,
 #ifdef CONFIG_HAS_ITS
 int vgic_move_lpi(struct vcpu *old, struct vcpu *new, struct pending_irq *p,
                   bool quiesced);
+unsigned int vgic_get_lpi_batch(struct vgic_dist *dist,
+                                struct pending_irq **batch, unsigned int size,
+                                unsigned long *next);
 #endif
 void vgic_migrate_irq(struct vgic_irq_rank *rank, struct vcpu *new,
                       unsigned int irq);

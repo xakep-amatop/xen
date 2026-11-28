@@ -770,6 +770,24 @@ int vgic_move_lpi(struct vcpu *old, struct vcpu *new, struct pending_irq *p,
     spin_unlock(&first->arch.vgic.lock);
     return rc;
 }
+
+/* The caller holds lpi_route_lock until it finishes using this batch. */
+unsigned int vgic_get_lpi_batch(struct vgic_dist *dist,
+                                struct pending_irq **batch, unsigned int size,
+                                unsigned long *next)
+{
+    unsigned int nr;
+
+    ASSERT(spin_is_locked(&dist->lpi_route_lock));
+    read_lock(&dist->pend_lpi_tree_lock);
+    nr = radix_tree_gang_lookup(&dist->pend_lpi_tree, (void **)batch,
+                                *next, size);
+    read_unlock(&dist->pend_lpi_tree_lock);
+    if ( nr )
+        *next = (unsigned long)batch[nr - 1]->irq + 1;
+    return nr;
+}
+
 #endif
 
 /* The route lock spans the handoff between the two queue locks. */
@@ -1418,7 +1436,7 @@ void vgic_vcpu_inject_lpi(struct domain *d, unsigned int virq)
 {
     struct vgic_dist *dist = &d->arch.vgic;
     struct pending_irq *p;
-    struct vcpu *v;
+    struct vcpu *v, *target;
     unsigned long flags;
     bool online;
 
@@ -1431,13 +1449,25 @@ void vgic_vcpu_inject_lpi(struct domain *d, unsigned int virq)
     p = radix_tree_lookup(&dist->pend_lpi_tree, virq);
     v = p ? domain_vcpu(d, p->lpi_vcpu_id) : NULL;
     read_unlock(&dist->pend_lpi_tree_lock);
-    if ( !v )
+    target = p ? domain_vcpu(d, read_atomic(&vits_lpi(p)->target)) : NULL;
+    if ( !v || !target )
     {
         spin_unlock_irqrestore(&dist->lpi_route_lock, flags);
         return;
     }
 
     spin_lock(&v->arch.vgic.lock);
+    if ( target != v && list_empty(&p->inflight) )
+    {
+        /*
+         * The route lock excludes new assertions. Move the idle binding
+         * under both queue locks before the first INT on the new route.
+         */
+        spin_unlock(&v->arch.vgic.lock);
+        if ( vgic_move_lpi(v, target, p, false) >= 0 )
+            v = target;
+        spin_lock(&v->arch.vgic.lock);
+    }
     spin_unlock(&dist->lpi_route_lock);
     online = is_vcpu_online(v);
     if ( online )
