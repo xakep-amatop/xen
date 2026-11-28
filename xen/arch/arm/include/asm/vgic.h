@@ -148,7 +148,8 @@ struct vgic_dist {
      * rank order.
      */
     spinlock_t lock;
-    uint32_t ctlr;
+    /* The guest has one interrupt group. LR and wakeup paths sample this. */
+    bool enabled;
     /* ICENABLER writes being published and live owners still to acknowledge. */
     atomic_t spi_writes;
     int nr_spis; /* Number of SPIs */
@@ -336,6 +337,7 @@ static inline paddr_t vgic_dist_base(const struct vgic_dist *vgic)
 
 
 extern struct vcpu *vgic_get_target_vcpu(struct vcpu *v, unsigned int virq);
+void vgic_set_dist_enabled(struct vcpu *v, bool enabled);
 extern void vgic_remove_irq_from_queues(struct vcpu *v, struct pending_irq *p);
 extern void gic_remove_from_lr_pending(struct vcpu *v, struct pending_irq *p);
 void gic_sync_banked_irq(struct vcpu *v, struct pending_irq *p);

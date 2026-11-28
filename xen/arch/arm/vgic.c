@@ -288,7 +288,7 @@ int domain_vgic_init(struct domain *d, unsigned int nr_spis)
     int i;
     int ret;
 
-    d->arch.vgic.ctlr = 0;
+    d->arch.vgic.enabled = false;
 
     /*
      * The vGIC relies on having a pending_irq available for every IRQ
@@ -975,6 +975,36 @@ void vgic_remove_irq_from_queues(struct vcpu *v, struct pending_irq *p)
     gic_remove_from_lr_pending(v, p);
 }
 
+void vgic_set_dist_enabled(struct vcpu *v, bool enabled)
+{
+    struct domain *d = v->domain;
+    struct vcpu *target;
+
+    vgic_lock(v);
+    if ( d->arch.vgic.enabled == enabled )
+    {
+        vgic_unlock(v);
+        return;
+    }
+    write_atomic(&d->arch.vgic.enabled, enabled);
+    vgic_unlock(v);
+
+    for_each_vcpu ( d, target )
+    {
+        unsigned long flags;
+        bool inflight;
+
+        /* Pair with queue insertion so re-enable cannot miss an arrival. */
+        spin_lock_irqsave(&target->arch.vgic.lock, flags);
+        inflight = !list_empty(&target->arch.vgic.inflight_irqs);
+        target->arch.vgic.lr_recheck = true;
+        spin_unlock_irqrestore(&target->arch.vgic.lock, flags);
+
+        if ( inflight && (enabled || target->is_running) )
+            vcpu_kick(target);
+    }
+}
+
 static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
                                  unsigned int virq, bool level,
                                  unsigned int source)
@@ -1038,8 +1068,9 @@ static void vgic_inject_irq_from(struct domain *d, struct vcpu *v,
 out:
     spin_unlock_irqrestore(&v->arch.vgic.lock, flags);
 
-    /* we have a new higher priority irq, inject it into the guest */
-    vcpu_kick(v);
+    /* Event channel upcalls must also wake a guest in SCHEDOP_block. */
+    if ( virq == d->arch.evtchn_irq || read_atomic(&d->arch.vgic.enabled) )
+        vcpu_kick(v);
 
     return;
 }
@@ -1053,6 +1084,10 @@ void vgic_inject_irq(struct domain *d, struct vcpu *v, unsigned int virq,
 bool vgic_evtchn_irq_pending(struct vcpu *v)
 {
     struct pending_irq *p;
+
+    /* The caller has already checked evtchn_upcall_pending. */
+    if ( !read_atomic(&v->domain->arch.vgic.enabled) )
+        return true;
 
     p = irq_to_pending(v, v->domain->arch.evtchn_irq);
     /* Does not work for LPIs. */
