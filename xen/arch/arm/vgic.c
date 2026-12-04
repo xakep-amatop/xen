@@ -377,19 +377,18 @@ void register_vgic_ops(struct domain *d, const struct vgic_ops *ops)
 
 void domain_vgic_free(struct domain *d)
 {
-    int i;
-    int ret;
+    const struct pending_irq *pending_irqs = d->arch.vgic.pending_irqs;
+    unsigned int nr_irqs = pending_irqs ? vgic_num_spi_lines(d) : 0;
+    unsigned int i;
 
-    for ( i = NR_LOCAL_IRQS; i < vgic_num_alloc_irqs(d); i++ )
+    for ( i = 0; i < nr_irqs; i++ )
     {
-        struct pending_irq *p;
-        unsigned int virq = idx_to_virq(d, i);
-
-        p = spi_to_pending(d, virq);
+        const struct pending_irq *p = &pending_irqs[i];
 
         if ( p->desc )
         {
-            ret = release_guest_irq(d, p->irq);
+            int ret = release_guest_irq(d, p->irq);
+
             if ( ret )
                 dprintk(XENLOG_G_WARNING, "d%u: Failed to release virq %u ret = %d\n",
                         d->domain_id, p->irq, ret);
