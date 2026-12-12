@@ -223,9 +223,12 @@ static int __overlay_init map_device_children(const struct dt_device_node *dev,
         dt_dprintk("Mapping children of %s to guest\n",
                    dt_node_full_name(dev));
 
-        ret = dt_for_each_irq_map(dev, &map_dt_irq_to_domain, mr_data);
-        if ( ret < 0 )
-            return ret;
+        if ( !is_hardware_domain(mr_data->d) || dt_device_is_available(dev) )
+        {
+            ret = dt_for_each_irq_map(dev, &map_dt_irq_to_domain, mr_data);
+            if ( ret < 0 )
+                return ret;
+        }
 
         ret = dt_for_each_range(dev, &map_range_to_domain, mr_data);
         if ( ret < 0 )

@@ -1188,6 +1188,7 @@ int dt_for_each_irq_map(const struct dt_device_node *dev,
     const __be32 *tmp, *imap;
     u32 intsize = 1, addrsize, pintsize = 0, paddrsize = 0;
     u32 imaplen;
+    unsigned int entry = 0;
     int i, ret;
 
     struct dt_raw_irq dt_raw_irq;
@@ -1254,6 +1255,8 @@ int dt_for_each_irq_map(const struct dt_device_node *dev,
     /* Parse interrupt-map */
     while ( imaplen > (addrsize + intsize + 1) )
     {
+        entry++;
+
         /* skip child unit address and child interrupt specifier */
         imap += addrsize + intsize;
         imaplen -= addrsize + intsize;
@@ -1326,7 +1329,9 @@ int dt_for_each_irq_map(const struct dt_device_node *dev,
         ret = dt_irq_translate(&dt_raw_irq, &dt_irq);
         if ( ret )
         {
-            dt_dprintk(" -> failed to translate IRQ: %d\n", ret);
+            printk(XENLOG_ERR
+                   "%s: cannot translate interrupt-map entry %u (%d)\n",
+                   dt_node_full_name(dev), entry, ret);
             return ret;
         }
 
