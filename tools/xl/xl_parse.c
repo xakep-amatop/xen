@@ -2253,7 +2253,8 @@ void parse_config_data(const char *config_source,
         }
     }
 
-    if (!xlu_cfg_get_list(config, "irqs", &irqs, &num_irqs, 0)) {
+    e = xlu_cfg_get_list(config, "irqs", &irqs, &num_irqs, 0);
+    if (!e) {
         b_info->num_irqs = num_irqs;
         b_info->irqs = calloc(num_irqs, sizeof(*b_info->irqs));
         if (b_info->irqs == NULL) {
@@ -2281,6 +2282,8 @@ void parse_config_data(const char *config_source,
             }
             b_info->irqs[i] = ul;
         }
+    } else if (e != ESRCH) {
+        exit(EXIT_FAILURE);
     }
 
     if (!xlu_cfg_get_list(config, "iomem", &iomem, &num_iomem, 0)) {
@@ -3068,8 +3071,16 @@ skip_usbdev:
         }
     }
 
-    if (!xlu_cfg_get_long (config, "nr_spis", &l, 0))
+    e = xlu_cfg_get_long(config, "nr_spis", &l, 0);
+    if (!e) {
+        if (l < 0 || (unsigned long)l >= LIBXL_NR_SPIS_DEFAULT) {
+            fprintf(stderr, "xl: nr_spis %ld out of range\n", l);
+            exit(EXIT_FAILURE);
+        }
         b_info->arch_arm.nr_spis = l;
+    } else if (e != ESRCH) {
+        exit(EXIT_FAILURE);
+    }
 
     xlu_cfg_get_defbool(config, "trap_unmapped_accesses",
                         &b_info->trap_unmapped_accesses, 0);
