@@ -24,6 +24,7 @@
 /* GIC DT interrupt specifier types (first cell) */
 #define GIC_DT_IRQ_TYPE_SPI  0
 #define GIC_DT_IRQ_TYPE_PPI  1
+#define GIC_DT_IRQ_TYPE_ESPI 2
 
 #define GICD_CTLR       (0x000)
 #define GICD_TYPER      (0x004)

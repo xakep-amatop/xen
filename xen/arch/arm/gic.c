@@ -237,6 +237,15 @@ int gic_irq_xlate(const u32 *intspec, unsigned int intsize,
                         intspec[1], irq);
         break;
 
+    case GIC_DT_IRQ_TYPE_ESPI:
+        /* The GIC version is known before the Distributor is probed. */
+        if ( !IS_ENABLED(CONFIG_GICV3_ESPI) ||
+             gic_hw_version() < GIC_V3 ||
+             intspec[1] >= NR_ESPI_IRQS )
+            return -EINVAL;
+        irq = espi_idx_to_intid(intspec[1]);
+        break;
+
     default:
         return -EINVAL;
     }
