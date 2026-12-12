@@ -210,16 +210,42 @@ int gic_irq_xlate(const u32 *intspec, unsigned int intsize,
                   unsigned int *out_hwirq,
                   unsigned int *out_type)
 {
+    unsigned int irq;
+
     if ( intsize < 3 )
         return -EINVAL;
 
-    /* Get the interrupt number and add 16 to skip over SGIs */
-    *out_hwirq = intspec[1] + 16;
+    switch ( intspec[0] )
+    {
+    case GIC_DT_IRQ_TYPE_SPI:
+        if ( intspec[1] > UINT_MAX - NR_LOCAL_IRQS )
+            return -EINVAL;
+        irq = NR_LOCAL_IRQS + intspec[1];
+        if ( irq > SPI_MAX_INTID )
+            printk_once(XENLOG_WARNING
+                        "GIC: DT SPI index %u out of range (INTID %u)\n",
+                        intspec[1], irq);
+        break;
 
-    /* For SPIs, we need to add 16 more to get the GIC irq ID number */
-    if ( !intspec[0] )
-        *out_hwirq += 16;
+    case GIC_DT_IRQ_TYPE_PPI:
+        if ( intspec[1] > UINT_MAX - NR_GIC_SGI )
+            return -EINVAL;
+        irq = NR_GIC_SGI + intspec[1];
+        if ( irq >= NR_LOCAL_IRQS )
+            printk_once(XENLOG_WARNING
+                        "GIC: DT PPI index %u out of range (INTID %u)\n",
+                        intspec[1], irq);
+        break;
 
+    default:
+        return -EINVAL;
+    }
+
+    /* Early callers can translate IRQs before the Distributor is probed. */
+    if ( gic_number_lines() && !gic_is_valid_line(irq) )
+        return -EINVAL;
+
+    *out_hwirq = irq;
     if ( out_type )
         *out_type = intspec[2] & IRQ_TYPE_SENSE_MASK;
 

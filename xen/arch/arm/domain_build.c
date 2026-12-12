@@ -1540,7 +1540,8 @@ static int __init handle_node(struct domain *d, struct kernel_info *kinfo,
     };
     static __initdata bool res_mem_node_found = false;
     struct dt_device_node *child;
-    int res, i, nirq, irq_id;
+    unsigned int i, nirq;
+    int res;
     const char *name;
     const char *path;
 
@@ -1590,17 +1591,34 @@ static int __init handle_node(struct domain *d, struct kernel_info *kinfo,
         return 0;
 
     /*
-     * The vGIC does not support routing hardware PPIs to guest. So
-     * we need to skip any node using PPIs.
+     * The vGIC does not support routing hardware PPIs to a guest. Skip
+     * nodes that use PPIs or IRQs Xen cannot translate.
      */
     nirq = dt_number_of_irq(node);
 
-    for ( i = 0 ; i < nirq ; i++ )
+    for ( i = 0; i < nirq; i++ )
     {
-        irq_id = platform_get_irq(node, i);
+        struct dt_raw_irq rirq;
+        struct dt_irq irq;
 
-        /* PPIs ranges from ID 16 to 31 */
-        if ( irq_id >= 16 && irq_id < 32 )
+        if ( dt_device_get_raw_irq(node, i, &rirq) )
+            continue;
+
+        if ( rirq.controller != dt_interrupt_controller )
+            continue;
+
+        /*
+         * Only inspect the IRQ here. Configuring it before we know
+         * whether to keep the node can affect a later device.
+         */
+        if ( dt_irq_translate(&rirq, &irq) )
+        {
+            printk(XENLOG_WARNING
+                   "%s: skipping node with untranslated IRQ %u\n", path, i);
+            return 0;
+        }
+
+        if ( irq.irq >= NR_GIC_SGI && irq.irq < NR_LOCAL_IRQS )
         {
             dt_dprintk(" Skip it (using PPIs)\n");
             return 0;

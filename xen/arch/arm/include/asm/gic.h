@@ -21,6 +21,10 @@
 #define NR_GIC_LOCAL_IRQS  NR_LOCAL_IRQS
 #define NR_GIC_SGI         16
 
+/* GIC DT interrupt specifier types (first cell) */
+#define GIC_DT_IRQ_TYPE_SPI  0
+#define GIC_DT_IRQ_TYPE_PPI  1
+
 #define GICD_CTLR       (0x000)
 #define GICD_TYPER      (0x004)
 #define GICD_IIDR       (0x008)
