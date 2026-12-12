@@ -1540,7 +1540,7 @@ static int __init handle_node(struct domain *d, struct kernel_info *kinfo,
     };
     static __initdata bool res_mem_node_found = false;
     struct dt_device_node *child;
-    int res, i, nirq, irq_id;
+    int res, i, nirq;
     const char *name;
     const char *path;
 
@@ -1597,10 +1597,10 @@ static int __init handle_node(struct domain *d, struct kernel_info *kinfo,
 
     for ( i = 0 ; i < nirq ; i++ )
     {
-        irq_id = platform_get_irq(node, i);
+        struct dt_irq irq;
 
-        /* PPIs ranges from ID 16 to 31 */
-        if ( irq_id >= 16 && irq_id < 32 )
+        if ( !dt_device_get_irq(node, i, &irq) &&
+             irq.irq >= NR_GIC_SGI && irq.irq < NR_LOCAL_IRQS )
         {
             dt_dprintk(" Skip it (using PPIs)\n");
             return 0;
