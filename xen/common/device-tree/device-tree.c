@@ -1561,11 +1561,14 @@ int dt_device_get_raw_irq(const struct dt_device_node *device,
     /* Get the reg property (if any) */
     addr = dt_get_property(device, "reg", NULL);
 
-    /* Try the new-style interrupts-extended first */
-    res = dt_parse_phandle_with_args(device, "interrupts-extended",
-                                     "#interrupt-cells", index, &args);
-    if ( !res )
+    /* An empty interrupts-extended slot must not fall back to interrupts. */
+    if ( dt_property_read_bool(device, "interrupts-extended") )
     {
+        res = dt_parse_phandle_with_args(device, "interrupts-extended",
+                                         "#interrupt-cells", index, &args);
+        if ( res )
+            return res;
+
         dt_dprintk(" using 'interrupts-extended' property\n");
         dt_dprintk(" intspec=%d intsize=%d\n", args.args[0], args.args_count);
 

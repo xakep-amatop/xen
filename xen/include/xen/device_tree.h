@@ -602,8 +602,8 @@ int dt_device_get_address(const struct dt_device_node *dev, unsigned int index,
  * dt_number_of_irq - Get the number of IRQ for a device
  * @device: the device whose number of interrupt is to be retrieved
  *
- * Return the number of irq for this device or 0 if there is no
- * interrupt or an error occurred.
+ * Return the number of interrupt slots, including empty entries in
+ * interrupts-extended, or 0 if there are no interrupts or on error.
  */
 unsigned int dt_number_of_irq(const struct dt_device_node *device);
 
@@ -636,6 +636,8 @@ int dt_device_get_irq(const struct dt_device_node *device, unsigned int index,
  *
  * This function resolves an interrupt for a device, no translation is
  * made. dt_irq_translate can be called after.
+ * An empty interrupts-extended slot returns -ENOENT. It still counts
+ * towards the index of subsequent interrupts.
  */
 int dt_device_get_raw_irq(const struct dt_device_node *device,
                           unsigned int index,

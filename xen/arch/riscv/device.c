@@ -66,6 +66,8 @@ int __overlay_init map_device_irqs_to_domain(struct domain *d,
         struct dt_raw_irq rirq;
 
         res = dt_device_get_raw_irq(dev, i, &rirq);
+        if ( res == -ENOENT )
+            continue;
         if ( res )
         {
             printk(XENLOG_ERR "Unable to retrieve irq %u for %s\n",
