@@ -13,6 +13,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
  - XENMEM_decrease_reservation no longer removes special pages; use
    XENMEM_remove_from_physmap.
  - On Arm:
+   - Xen rejects unsupported GIC interrupt types in the device tree.
+     When building the hardware domain, Xen skips a device and its
+     children if it cannot translate a device interrupt. A translation
+     failure in a PCI interrupt-map can prevent the hardware domain
+     from starting. Dom0less device assignment also fails if Xen
+     cannot translate a required interrupt.
    - DesignWare PCIe host bridges use iATU window 0 for config space by
      default.  Use "pci-dw-legacy-cfg-atu" with hardware domain kernels
      older than Linux 5.11.
@@ -24,6 +30,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ### Added
  - On Arm:
+   - Xen recognizes the standard device tree encoding for GICv3.1
+     extended SPIs (type 2) when the hardware supports them and
+     CONFIG_GICV3_ESPI is enabled.
    - R-Car Gen5 PCI host controller support.
 
 ### Removed
