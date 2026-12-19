@@ -1007,7 +1007,7 @@ static int vgic_v3_its_mmio_read(struct vcpu *v, mmio_info_t *info,
         have_cmd_lock = spin_trylock(&its->vcmd_lock);
         reg = its->enabled ? GITS_CTLR_ENABLE : 0;
 
-        if ( have_cmd_lock && its->cwriter == its->creadr )
+        if ( have_cmd_lock && (!its->enabled || its->cwriter == its->creadr) )
             reg |= GITS_CTLR_QUIESCENT;
 
         if ( have_cmd_lock )
@@ -1058,11 +1058,20 @@ static int vgic_v3_its_mmio_read(struct vcpu *v, mmio_info_t *info,
         if ( !vgic_reg64_check_access(info->dabt) ) goto bad_width;
 
         /*
-         * Lockless access, to avoid waiting for the whole command queue to be
-         * finished completely. Xen updates its->creadr atomically after each
-         * command has been handled, this allows other VCPUs to monitor the
-         * progress.
+         * Pick up commands queued while the ITS was disabled. If another
+         * vCPU is processing the queue, let the caller observe its progress
+         * without waiting for it to finish.
          */
+        if ( spin_trylock(&its->vcmd_lock) )
+        {
+            if ( its->enabled && its->creadr != its->cwriter )
+            {
+                if ( vgic_its_handle_cmds(v->domain, its) )
+                    gdprintk(XENLOG_WARNING, "error handling ITS commands\n");
+            }
+            spin_unlock(&its->vcmd_lock);
+        }
+
         reg = read_u64_atomic(&its->creadr);
         *r = vreg_reg64_extract(reg, info);
         break;
