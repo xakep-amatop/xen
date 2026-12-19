@@ -1851,13 +1851,15 @@ static int vgic_v3_domain_init(struct domain *d)
         d->arch.vgic.rdist_regions[0].first_cpu = 0;
 
         /*
-         * TODO: only SPIs for now, adjust this when guests need LPIs.
-         * Please note that this value just describes the bits required
-         * in the stream interface, which is of no real concern for our
-         * emulation. So we just go with "10" here to cover all eventual
-         * SPIs (even if the guest implements less).
+         * Normal SPIs need 10 INTID bits, extended SPIs need 13.
+         * TODO: Advertise at least 14 bits when domains using the virtual
+         * layout gain LPI support.
          */
         d->arch.vgic.intid_bits = 10;
+#ifdef CONFIG_GICV3_ESPI
+        if ( d->arch.vgic.nr_espis > 0 )
+            d->arch.vgic.intid_bits = 13;
+#endif
     }
 
     ret = vgic_v3_its_init_domain(d);
